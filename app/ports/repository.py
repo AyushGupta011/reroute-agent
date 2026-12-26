@@ -32,9 +32,29 @@ class RepositoryPort(Protocol):
         disruption: Disruption,
         booking: Booking,
         audit_event: AuditEvent,
+        *,
+        outbox_events: list[tuple[str, dict[str, object]]] | None = None,
     ) -> None: ...
 
-    def create_booking(self, booking: Booking, audit_event: AuditEvent) -> None: ...
+    def create_booking(
+        self,
+        booking: Booking,
+        audit_event: AuditEvent,
+        *,
+        outbox_events: list[tuple[str, dict[str, object]]] | None = None,
+    ) -> None: ...
+
+    def claim_booking_lease(
+        self,
+        booking_id: str,
+        *,
+        owner: str,
+        now_utc: datetime,
+        lease_ttl_seconds: int,
+        expected_states: set[BookingState] | None = None,
+    ) -> Booking | None: ...
+
+    def release_booking_lease(self, booking_id: str, *, owner: str) -> None: ...
 
     def get_booking(self, booking_id: str) -> Booking | None: ...
 
@@ -45,6 +65,8 @@ class RepositoryPort(Protocol):
     def list_bookings_for_trip(self, trip_id: str) -> list[Booking]: ...
 
     def list_bookings_in_states(self, states: set[BookingState]) -> list[Booking]: ...
+
+    def list_pending_settlement_bookings(self) -> list[Booking]: ...
 
     def list_stale_in_states(
         self,
@@ -58,6 +80,7 @@ class RepositoryPort(Protocol):
         *,
         expected_version: int,
         audit_event: AuditEvent | None = None,
+        lease_owner: str | None = None,
     ) -> None: ...
 
     def append_audit_event(self, audit_event: AuditEvent) -> None: ...

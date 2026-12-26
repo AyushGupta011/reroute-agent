@@ -5,8 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import uuid4
 
-from app.domain.errors import ActiveBookingExistsError, ValidationError
-from app.domain.models import ApprovalChannel, AuditEvent, Booking
+from app.domain.errors import (
+    ActiveBookingExistsError,
+    PaymentNotSettledError,
+    ValidationError,
+)
+from app.domain.models import ApprovalChannel, AuditEvent, Booking, PaymentStatus
 from app.domain.money import FxRates
 from app.domain.ranking import RankedOption
 from app.domain.states import (
@@ -29,6 +33,12 @@ class RetryBookingResult:
     ranked_options: tuple[RankedOption, ...]
 
 
+_SETTLED_FOR_RETRY: frozenset[PaymentStatus] = frozenset({
+    PaymentStatus.NONE,
+    PaymentStatus.RELEASED,
+})
+
+
 def start_retry_booking(
     *,
     disruption_id: str,
@@ -41,10 +51,12 @@ def start_retry_booking(
     session_id: str | None = None,
     fx_rates: FxRates | None = None,
     preference_parser: PreferenceParserPort | None = None,
+    auto_search: bool = True,
 ) -> RetryBookingResult:
     """Create a fresh booking attempt after FAILED or EXPIRED, keeping prior history.
 
-    Refuses if any attempt for the disruption is active, UNKNOWN, or CONFIRMED.
+    Refuses if any attempt is active, UNKNOWN, or CONFIRMED, or if the previous
+    attempt's payment is not NONE or RELEASED.
     """
     disruption = repo.get_disruption(disruption_id)
     if disruption is None:
@@ -80,6 +92,19 @@ def start_retry_booking(
             f"(latest attempt is {latest.state.value})"
         )
 
+    if latest.payment_status not in _SETTLED_FOR_RETRY:
+        raise PaymentNotSettledError(
+            f"Cannot retry booking while previous attempt {latest.booking_id!r} "
+            f"payment status is {latest.payment_status.value} (must be NONE or RELEASED)"
+        )
+
+    for earlier in attempts[:-1]:
+        if earlier.payment_status in {PaymentStatus.HELD, PaymentStatus.CAPTURED}:
+            raise PaymentNotSettledError(
+                f"Cannot retry booking while prior attempt {earlier.booking_id!r} "
+                f"payment status is {earlier.payment_status.value}"
+            )
+
     now = clock.now_utc()
     new_booking_id = f"bkg_{uuid4().hex[:12]}"
     new_booking = Booking(
@@ -92,6 +117,7 @@ def start_retry_booking(
         created_at_utc=now,
         updated_at_utc=now,
         max_status_checks=registry.config.max_status_checks,
+        max_payment_settlement_attempts=registry.config.max_payment_settlement_attempts,
         attempt_number=latest.attempt_number + 1,
         previous_booking_id=latest.booking_id,
     )
@@ -112,7 +138,15 @@ def start_retry_booking(
             "channel": channel.value,
         },
     )
-    repo.create_booking(new_booking, audit)
+    outbox = (
+        None
+        if auto_search
+        else [("search_options", {"booking_id": new_booking_id, "trip_id": trip.trip_id})]
+    )
+    repo.create_booking(new_booking, audit, outbox_events=outbox)
+
+    if not auto_search:
+        return RetryBookingResult(booking=new_booking, ranked_options=())
 
     updated, ranked = search_options(
         booking=new_booking,

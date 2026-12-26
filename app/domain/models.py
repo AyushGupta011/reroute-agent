@@ -233,11 +233,15 @@ class Booking:
     provider_booking_ref: str | None = None
     status_check_attempts: int = 0
     max_status_checks: int = 3
+    payment_settlement_attempts: int = 0
+    max_payment_settlement_attempts: int = 3
     manual_review_required: bool = False
     last_error: str | None = None
     explanation: str | None = None
     attempt_number: int = 1
     previous_booking_id: str | None = None
+    lease_owner: str | None = None
+    lease_expires_at_utc: datetime | None = None
     version: int = 0
 
     def __post_init__(self) -> None:
@@ -253,12 +257,27 @@ class Booking:
             object.__setattr__(
                 self, "booking_started_at_utc", ensure_utc(self.booking_started_at_utc)
             )
+        if self.lease_expires_at_utc is not None:
+            object.__setattr__(
+                self, "lease_expires_at_utc", ensure_utc(self.lease_expires_at_utc)
+            )
         if self.max_status_checks < 1:
             raise ValidationError("max_status_checks must be at least 1")
         if self.status_check_attempts < 0:
             raise ValidationError("status_check_attempts must be non-negative")
+        if self.max_payment_settlement_attempts < 1:
+            raise ValidationError("max_payment_settlement_attempts must be at least 1")
+        if self.payment_settlement_attempts < 0:
+            raise ValidationError("payment_settlement_attempts must be non-negative")
         if self.attempt_number < 1:
             raise ValidationError("attempt_number must be at least 1")
+
+    def has_active_lease(self, now_utc: datetime) -> bool:
+        return (
+            self.lease_owner is not None
+            and self.lease_expires_at_utc is not None
+            and self.lease_expires_at_utc > ensure_utc(now_utc)
+        )
 
     def transition(self, target: BookingState, *, now_utc: datetime, **updates: Any) -> Booking:
         """Return a new Booking in target state after validating the transition."""

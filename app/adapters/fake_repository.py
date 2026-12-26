@@ -1,17 +1,19 @@
-"""In-memory repository enforcing uniqueness, single active booking, and audit timeline."""
+"""In-memory repository enforcing uniqueness, partial-unique active rule, CAS, and leases."""
 
 from __future__ import annotations
 
 import threading
-from datetime import date, datetime
+from dataclasses import replace
+from datetime import date, datetime, timedelta
 
 from app.domain.errors import (
     ActiveBookingExistsError,
+    BookingConflictError,
     DomainError,
     DuplicateDisruptionError,
     DuplicateEventError,
 )
-from app.domain.models import AuditEvent, Booking, Disruption, Trip, UserRules
+from app.domain.models import AuditEvent, Booking, Disruption, PaymentStatus, Trip, UserRules
 from app.domain.states import ACTIVE_BOOKING_STATES, NON_REBOOKABLE_STATES, BookingState
 from app.domain.time_utils import ensure_utc
 
@@ -26,6 +28,7 @@ class InMemoryRepository:
         self._disruption_by_natural_key: dict[tuple[str, str, date], str] = {}
         self._bookings: dict[str, Booking] = {}
         self._timeline: dict[str, list[AuditEvent]] = {}
+        self.outbox_events: list[tuple[str, dict[str, object]]] = []
 
     def save_trip(self, trip: Trip, rules: UserRules) -> None:
         with self._lock:
@@ -71,6 +74,8 @@ class InMemoryRepository:
         disruption: Disruption,
         booking: Booking,
         audit_event: AuditEvent,
+        *,
+        outbox_events: list[tuple[str, dict[str, object]]] | None = None,
     ) -> None:
         with self._lock:
             if disruption.event_id in self._processed_events:
@@ -92,8 +97,16 @@ class InMemoryRepository:
             self._disruption_by_natural_key[disruption.natural_key] = disruption.disruption_id
             self._bookings[booking.booking_id] = booking
             self._timeline.setdefault(audit_event.trip_id, []).append(audit_event)
+            if outbox_events:
+                self.outbox_events.extend(outbox_events)
 
-    def create_booking(self, booking: Booking, audit_event: AuditEvent) -> None:
+    def create_booking(
+        self,
+        booking: Booking,
+        audit_event: AuditEvent,
+        *,
+        outbox_events: list[tuple[str, dict[str, object]]] | None = None,
+    ) -> None:
         with self._lock:
             if booking.disruption_id not in self._disruptions:
                 raise DomainError(f"Unknown disruption_id: {booking.disruption_id!r}")
@@ -108,6 +121,48 @@ class InMemoryRepository:
                     )
             self._bookings[booking.booking_id] = booking
             self._timeline.setdefault(audit_event.trip_id, []).append(audit_event)
+            if outbox_events:
+                self.outbox_events.extend(outbox_events)
+
+    def claim_booking_lease(
+        self,
+        booking_id: str,
+        *,
+        owner: str,
+        now_utc: datetime,
+        lease_ttl_seconds: int,
+        expected_states: set[BookingState] | None = None,
+    ) -> Booking | None:
+        now = ensure_utc(now_utc)
+        expires = now + timedelta(seconds=lease_ttl_seconds)
+        with self._lock:
+            current = self._bookings.get(booking_id)
+            if current is None:
+                return None
+            if expected_states is not None and current.state not in expected_states:
+                return None
+            if current.has_active_lease(now) and current.lease_owner != owner:
+                return None
+            claimed = replace(
+                current,
+                lease_owner=owner,
+                lease_expires_at_utc=expires,
+                version=current.version + 1,
+            )
+            self._bookings[booking_id] = claimed
+            return claimed
+
+    def release_booking_lease(self, booking_id: str, *, owner: str) -> None:
+        with self._lock:
+            current = self._bookings.get(booking_id)
+            if current is None or current.lease_owner != owner:
+                return
+            self._bookings[booking_id] = replace(
+                current,
+                lease_owner=None,
+                lease_expires_at_utc=None,
+                version=current.version + 1,
+            )
 
     def get_booking(self, booking_id: str) -> Booking | None:
         with self._lock:
@@ -137,6 +192,24 @@ class InMemoryRepository:
         with self._lock:
             return [b for b in self._bookings.values() if b.state in states]
 
+    def list_pending_settlement_bookings(self) -> list[Booking]:
+        with self._lock:
+            return [
+                b
+                for b in self._bookings.values()
+                if not b.manual_review_required
+                and (
+                    (
+                        b.state is BookingState.CONFIRMED
+                        and b.payment_status is PaymentStatus.HELD
+                    )
+                    or (
+                        b.state is BookingState.FAILED
+                        and b.payment_status in {PaymentStatus.HELD, PaymentStatus.CAPTURED}
+                    )
+                )
+            ]
+
     def list_stale_in_states(
         self,
         states: set[BookingState],
@@ -163,6 +236,7 @@ class InMemoryRepository:
         *,
         expected_version: int,
         audit_event: AuditEvent | None = None,
+        lease_owner: str | None = None,
     ) -> None:
         with self._lock:
             current = self._bookings.get(booking.booking_id)
@@ -180,9 +254,14 @@ class InMemoryRepository:
                 self._bookings[booking.booking_id] = booking
             else:
                 if current.version != expected_version:
-                    raise DomainError(
+                    raise BookingConflictError(
                         f"Optimistic lock conflict for {booking.booking_id}: "
                         f"expected version {expected_version}, found {current.version}"
+                    )
+                if lease_owner is not None and current.lease_owner != lease_owner:
+                    raise BookingConflictError(
+                        f"Lease owner conflict for {booking.booking_id}: "
+                        f"expected {lease_owner!r}, found {current.lease_owner!r}"
                     )
                 if booking.state in ACTIVE_BOOKING_STATES:
                     for other in self._bookings.values():

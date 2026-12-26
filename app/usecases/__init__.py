@@ -6,6 +6,7 @@ from app.usecases.parse_preferences import explain_ranked_options, parse_user_pr
 from app.usecases.provider_registry import ProviderRegistry
 from app.usecases.reconcile_booking import (
     ReconciliationSummary,
+    SettlementRetrySummary,
     StaleRecoverySummary,
     expire_overdue_approvals,
     mark_stale_bookings_unknown,
@@ -13,6 +14,7 @@ from app.usecases.reconcile_booking import (
     recover_stale_approved_bookings,
     recover_stale_in_progress_bookings,
     recover_stale_payment_held_bookings,
+    retry_pending_payment_settlements,
 )
 from app.usecases.retry_booking import RetryBookingResult, start_retry_booking
 from app.usecases.search_options import search_options
@@ -23,6 +25,7 @@ __all__ = [
     "ProviderRegistry",
     "ReconciliationSummary",
     "RetryBookingResult",
+    "SettlementRetrySummary",
     "StaleRecoverySummary",
     "book_option",
     "expire_overdue_approvals",
@@ -34,6 +37,7 @@ __all__ = [
     "recover_stale_approved_bookings",
     "recover_stale_in_progress_bookings",
     "recover_stale_payment_held_bookings",
+    "retry_pending_payment_settlements",
     "search_options",
     "start_retry_booking",
 ]

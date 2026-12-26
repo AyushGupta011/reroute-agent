@@ -26,7 +26,15 @@ class DuplicateDisruptionError(DomainError):
 
 
 class ActiveBookingExistsError(DomainError):
-    """A disruption already has an active or confirmed booking."""
+    """A disruption already has an active, UNKNOWN, or confirmed booking."""
+
+
+class BookingConflictError(DomainError):
+    """Compare-and-swap version mismatch or active lease held by another worker."""
+
+
+class PaymentNotSettledError(DomainError):
+    """Previous booking attempt payment is neither NONE nor RELEASED."""
 
 
 class UnauthorizedApprovalError(DomainError):

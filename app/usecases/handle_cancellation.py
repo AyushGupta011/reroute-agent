@@ -110,6 +110,7 @@ def handle_cancellation(
         created_at_utc=now,
         updated_at_utc=now,
         max_status_checks=registry.config.max_status_checks,
+        max_payment_settlement_attempts=registry.config.max_payment_settlement_attempts,
     )
     audit = AuditEvent(
         event_id=f"aud_{uuid4().hex}",
@@ -129,8 +130,16 @@ def handle_cancellation(
         },
     )
 
+    outbox = (
+        None
+        if auto_search
+        else [("search_options", {"booking_id": booking_id, "trip_id": trip.trip_id})]
+    )
+
     try:
-        repo.create_disruption_with_booking(disruption, booking, audit)
+        repo.create_disruption_with_booking(
+            disruption, booking, audit, outbox_events=outbox
+        )
     except DuplicateEventError:
         existing = repo.get_disruption_by_natural_key(
             event.trip_id, event.flight_number, event.flight_date

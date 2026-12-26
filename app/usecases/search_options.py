@@ -36,6 +36,7 @@ def search_options(
     new_price: Money | None = None,
     gone_option: Option | None = None,
     actor: str = "system:search_options",
+    lease_owner: str | None = None,
 ) -> tuple[Booking, list[RankedOption]]:
     """Query configured providers for allowed modes, rank top 3, persist & notify."""
     now = clock.now_utc()
@@ -105,7 +106,12 @@ def search_options(
             occurred_at_utc=now,
             payload={"reason": reason, "excluded_option_ids": sorted(exclude_option_ids)},
         )
-        repo.save_booking(updated, expected_version=expected_version, audit_event=event)
+        repo.save_booking(
+            updated,
+            expected_version=expected_version,
+            audit_event=event,
+            lease_owner=lease_owner,
+        )
         notifier.send_no_options(trip, updated, reason)
         return updated, []
 
@@ -150,7 +156,12 @@ def search_options(
         occurred_at_utc=now,
         payload=payload,
     )
-    repo.save_booking(updated, expected_version=expected_version, audit_event=event)
+    repo.save_booking(
+        updated,
+        expected_version=expected_version,
+        audit_event=event,
+        lease_owner=lease_owner,
+    )
 
     if reprompt_kind == "price_change" and old_price is not None and new_price is not None:
         notifier.send_price_change(trip, updated, old_price, new_price, ranked)
