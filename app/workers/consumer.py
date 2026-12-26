@@ -7,6 +7,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from app.adapters.telegram import configure_telegram_logging
 from app.api.dependencies import AppContainer, build_default_container
 from app.domain.models import ApprovalChannel
 from app.domain.states import BookingState
@@ -130,6 +131,7 @@ class JobProcessor:
 def run_worker_forever(sweep_interval_seconds: float = 5.0) -> None:
     logging.basicConfig(level=logging.INFO)
     container = build_default_container()
+    configure_telegram_logging(container.settings.telegram_bot_token)
     processor = JobProcessor(container)
     last_sweep = 0.0
     tg_offset: int | None = None

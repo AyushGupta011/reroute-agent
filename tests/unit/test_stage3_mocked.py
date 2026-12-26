@@ -24,7 +24,15 @@ from app.adapters.aeroapi import AeroAPIFlightStatus
 from app.adapters.callback_store import InMemoryCallbackStore
 from app.adapters.mock_airline_provider import MockAirlineProvider
 from app.adapters.system_clock import SystemClock
-from app.adapters.telegram import MAX_CALLBACK_BYTES, TelegramNotifier, TelegramPoller
+from app.adapters.telegram import (
+    MAX_CALLBACK_BYTES,
+    TelegramAPIError,
+    TelegramNotifier,
+    TelegramPoller,
+    TelegramTokenRedactingFilter,
+    configure_telegram_logging,
+    redact_telegram_token,
+)
 from app.api.dependencies import AppContainer
 from app.api.main import create_app
 from app.api.rate_limit import RateLimiter
@@ -682,3 +690,100 @@ def test_api_labels_mock_providers() -> None:
     assert h["mock_mode"] is True
     assert h["telegram_enabled"] is False
     assert h["aeroapi_enabled"] is False
+
+
+def test_telegram_token_never_leaks_in_logs_or_errors(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    secret_token = "987654321:AAFakeSecretToken_xyz123"
+    assert secret_token not in redact_telegram_token(
+        f"https://api.telegram.org/bot{secret_token}/sendMessage", secret_token
+    )
+    assert secret_token not in redact_telegram_token(
+        f"https://api.telegram.org/file/bot{secret_token}/photos/1.jpg"
+    )
+    assert "<REDACTED>" in redact_telegram_token(
+        f"POST https://api.telegram.org/bot{secret_token}/getUpdates failed"
+    )
+
+    configure_telegram_logging(secret_token)
+    assert logging.getLogger("httpx").level >= logging.WARNING
+    assert logging.getLogger("httpcore").level >= logging.WARNING
+
+    def failing_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/getUpdates"):
+            raise httpx.ConnectError(f"failed connecting to {req.url}")
+        return httpx.Response(500, text="upstream error", request=req)
+
+    transport = httpx.MockTransport(failing_handler)
+    callbacks = InMemoryCallbackStore()
+    notifier = TelegramNotifier(
+        bot_token=secret_token, callback_store=callbacks, transport=transport
+    )
+    repo = InMemoryRepository()
+    trip = _trip(linked_tg="42001")
+    repo.save_trip(trip, _rules())
+    clock = FakeClock(BASE)
+    poller = TelegramPoller(
+        bot_token=secret_token,
+        callback_store=callbacks,
+        repo=repo,
+        registry=ProviderRegistry(
+            AppConfig(),
+            flight_providers={"fake": FakeFlightProvider([_opt()])},
+            bus_providers={"fake": FakeBusProvider()},
+        ),
+        payments=FakePayments(),
+        notifier=notifier,
+        clock=clock,
+        transport=transport,
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        # 1. Notifier 500 error must redact token and detach unredacted __cause__
+        with pytest.raises(TelegramAPIError) as exc_send:
+            notifier.send_expired(
+                trip,
+                handle_cancellation(
+                    DisruptionEvent(
+                        event_id="ev_tok",
+                        trip_id=trip.trip_id,
+                        flight_number="AI101",
+                        flight_date=TRIP_DATE,
+                        status="CANCELLED",
+                        occurred_at_utc=BASE,
+                    ),
+                    repo=repo,
+                    registry=ProviderRegistry(
+                        AppConfig(),
+                        flight_providers={"fake": FakeFlightProvider()},
+                        bus_providers={"fake": FakeBusProvider()},
+                    ),
+                    notifier=FakeNotifier(),
+                    clock=clock,
+                ).booking,
+            )
+        assert secret_token not in str(exc_send.value)
+        assert secret_token not in repr(exc_send.value)
+        assert exc_send.value.__cause__ is None
+
+        # 2. Poller ConnectError must redact token and detach __cause__
+        with pytest.raises(TelegramAPIError) as exc_poll:
+            poller.poll_once()
+        assert secret_token not in str(exc_poll.value)
+        assert exc_poll.value.__cause__ is None
+
+        # 3. _answer_callback 500 warning log must not contain token
+        poller.handle_callback_query(
+            {"id": "cb_err", "from": {"id": 42001}, "data": "ap:forged"}
+        )
+
+        # 4. Logging filter strips tokens even when a logger logs the raw URL directly
+        test_logger = logging.getLogger("telegram_leak_check")
+        test_logger.addFilter(TelegramTokenRedactingFilter(secret_token))
+        test_logger.error(
+            "HTTP Request: POST https://api.telegram.org/bot%s/sendMessage", secret_token
+        )
+
+    assert secret_token not in caplog.text
+

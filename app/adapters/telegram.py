@@ -7,6 +7,7 @@ Full TLS verification is always enabled.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -33,6 +34,58 @@ logger = logging.getLogger(__name__)
 CALLBACK_PREFIX = "ap:"
 MAX_CALLBACK_BYTES = 64
 
+_BOT_TOKEN_PATH_RE = re.compile(r"(/file)?/bot[^/\s?#]+")
+
+
+class TelegramAPIError(RuntimeError):
+    """Sanitized Telegram API error guaranteed not to contain the bot token."""
+
+
+def redact_telegram_token(text: str, token: str = "") -> str:
+    """Redact Telegram bot tokens from URLs, logs, and error messages."""
+    redacted = _BOT_TOKEN_PATH_RE.sub(lambda m: f"{m.group(1) or ''}/bot<REDACTED>", text)
+    if token:
+        redacted = redacted.replace(token, "<REDACTED>")
+    return redacted
+
+
+class TelegramTokenRedactingFilter(logging.Filter):
+    """Logging filter that strips Telegram bot tokens from formatted log records."""
+
+    def __init__(self, token: str = "") -> None:
+        super().__init__()
+        self._token = token
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        cleaned = redact_telegram_token(rendered, self._token)
+        if cleaned != rendered:
+            record.msg = cleaned
+            record.args = ()
+        if record.exc_text:
+            record.exc_text = redact_telegram_token(record.exc_text, self._token)
+        return True
+
+
+def configure_telegram_logging(token: str = "") -> None:
+    """Suppress verbose httpx/httpcore request logging and attach a token-redaction filter."""
+    for name in ("httpx", "httpcore"):
+        lg = logging.getLogger(name)
+        if lg.level == logging.NOTSET or lg.level < logging.WARNING:
+            lg.setLevel(logging.WARNING)
+    redactor = TelegramTokenRedactingFilter(token)
+    for target in (
+        logging.getLogger(),
+        logging.getLogger("httpx"),
+        logging.getLogger("httpcore"),
+        logger,
+    ):
+        if not any(isinstance(f, TelegramTokenRedactingFilter) for f in target.filters):
+            target.addFilter(redactor)
+
 
 @dataclass(frozen=True, slots=True)
 class CallbackHandlingResult:
@@ -53,6 +106,7 @@ class TelegramNotifier:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._bot_token = bot_token.strip()
+        configure_telegram_logging(self._bot_token)
         self._callbacks = callback_store
         self._api_url = f"{api_base_url.rstrip('/')}/bot{self._bot_token}"
         self._client = httpx.Client(
@@ -80,8 +134,12 @@ class TelegramNotifier:
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
-        resp = self._client.post(f"{self._api_url}/sendMessage", json=payload)
-        resp.raise_for_status()
+        try:
+            resp = self._client.post(f"{self._api_url}/sendMessage", json=payload)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            safe_msg = redact_telegram_token(str(exc), self._bot_token)
+            raise TelegramAPIError(f"Telegram sendMessage failed: {safe_msg}") from None
 
     def _build_option_keyboard(
         self,
@@ -233,6 +291,7 @@ class TelegramPoller:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._bot_token = bot_token.strip()
+        configure_telegram_logging(self._bot_token)
         self._callbacks = callback_store
         self._repo = repo
         self._registry = registry
@@ -260,7 +319,7 @@ class TelegramPoller:
         if not self.enabled or not callback_query_id:
             return
         try:
-            self._client.post(
+            resp = self._client.post(
                 f"{self._api_url}/answerCallbackQuery",
                 json={
                     "callback_query_id": callback_query_id,
@@ -268,8 +327,13 @@ class TelegramPoller:
                     "show_alert": show_alert,
                 },
             )
-        except Exception:
-            logger.exception("Failed to answer Telegram callback %s", callback_query_id)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Failed to answer Telegram callback %s: %s",
+                callback_query_id,
+                redact_telegram_token(str(exc), self._bot_token),
+            )
 
     def handle_callback_query(self, callback_query: dict[str, Any]) -> CallbackHandlingResult:
         cb_id = str(callback_query.get("id", ""))
@@ -369,8 +433,12 @@ class TelegramPoller:
         }
         if offset is not None:
             params["offset"] = offset
-        resp = self._client.get(f"{self._api_url}/getUpdates", params=params)
-        resp.raise_for_status()
+        try:
+            resp = self._client.get(f"{self._api_url}/getUpdates", params=params)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            safe_msg = redact_telegram_token(str(exc), self._bot_token)
+            raise TelegramAPIError(f"Telegram getUpdates failed: {safe_msg}") from None
         body = resp.json()
         if not body.get("ok"):
             return offset, []
