@@ -75,7 +75,7 @@ def authorize_user_action(
             raise DemoApprovalNotAllowedError(
                 "Web approval requires a matching demo visitor session"
             )
-        registry.assert_demo_web_providers_fake(selected_option)
+        registry.assert_demo_web_providers_mock(selected_option)
         return
 
     if channel is ApprovalChannel.TELEGRAM:
@@ -191,9 +191,9 @@ def book_option(
     if selected_preview is None:
         raise ValidationError(f"Option {option_id!r} is not among the offered options")
 
-    # Enforce fake-only for demo web approval and config-driven provider BEFORE leasing/holding.
+    # Enforce mock-only for demo web approval and config-driven provider BEFORE leasing/holding.
     if channel is ApprovalChannel.DEMO_WEB:
-        registry.assert_demo_web_providers_fake(selected_preview)
+        registry.assert_demo_web_providers_mock(selected_preview)
     provider = registry.assert_provider_matches(selected_preview)
 
     rates = fx_rates if fx_rates is not None else FxRates()

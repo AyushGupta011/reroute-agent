@@ -8,6 +8,8 @@ from app.domain.models import Option, TravelMode
 from app.ports.bus_provider import BusProviderPort
 from app.ports.flight_provider import FlightProviderPort
 
+ALLOWED_DEMO_WEB_PROVIDERS: frozenset[str] = frozenset({"fake", "mock_airline"})
+
 
 class ProviderRegistry:
     def __init__(
@@ -64,12 +66,15 @@ class ProviderRegistry:
             )
         return provider
 
-    def assert_demo_web_providers_fake(self, option: Option | None = None) -> None:
-        if self._config.flight_provider != "fake" or self._config.bus_provider != "fake":
+    def assert_demo_web_providers_mock(self, option: Option | None = None) -> None:
+        if (
+            self._config.flight_provider not in ALLOWED_DEMO_WEB_PROVIDERS
+            or self._config.bus_provider not in ALLOWED_DEMO_WEB_PROVIDERS
+        ):
             raise DemoApprovalNotAllowedError(
-                "Web demo approval is allowed only when all booking providers are fake"
+                "Web demo approval is allowed only with mock providers (fake or mock_airline)"
             )
-        if option is not None and option.provider != "fake":
+        if option is not None and option.provider not in ALLOWED_DEMO_WEB_PROVIDERS:
             raise DemoApprovalNotAllowedError(
-                f"Web demo approval is forbidden for non-fake option provider {option.provider!r}"
+                f"Web demo approval is forbidden for real provider {option.provider!r}"
             )

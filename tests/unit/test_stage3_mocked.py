@@ -112,10 +112,18 @@ def test_config_requires_lease_and_stale_exceed_timeout() -> None:
     assert ok.stale_booking_threshold_seconds > ok.provider_timeout_seconds
 
 
-def test_duffel_skipped_and_mock_airline_blocks_demo_web() -> None:
+def test_duffel_skipped_and_demo_web_allows_mock_only() -> None:
+    from mock_airline.app import create_mock_airline_app
+
     reg = ProviderRegistry(AppConfig(flight_provider="duffel_test"))
     with pytest.raises(ProviderConfigError, match="duffel_test_"):
         reg.get_flight_provider()
+
+    # mock_airline admin endpoints MUST be disabled (403) by default
+    ma_default = TestClient(create_mock_airline_app())
+    assert ma_default.post("/admin/faults", json={"mode": "timeout"}).status_code == 403
+    assert ma_default.post("/admin/reset").status_code == 403
+    assert ma_default.get("/admin/stats").status_code == 403
 
     clock = FakeClock(BASE)
     repo = InMemoryRepository()
@@ -143,6 +151,37 @@ def test_duffel_skipped_and_mock_airline_blocks_demo_web() -> None:
                     ],
                 },
             )
+            if req.url.path == "/v1/offers/search"
+            else (
+                httpx.Response(
+                    200,
+                    json={
+                        "is_mock": True,
+                        "available": True,
+                        "offer": {
+                            "offer_id": "ma_1",
+                            "carrier": "MockAir",
+                            "service_code": "MA-1",
+                            "origin": "DEL",
+                            "destination": "BOM",
+                            "departure_utc": (BASE + timedelta(hours=2)).isoformat(),
+                            "arrival_utc": (BASE + timedelta(hours=4)).isoformat(),
+                            "price_amount": "5000.00",
+                            "price_currency": "INR",
+                            "seats_available": 2,
+                        },
+                    },
+                )
+                if req.method == "GET"
+                else httpx.Response(
+                    201,
+                    json={
+                        "is_mock": True,
+                        "status": "confirmed",
+                        "pnr": "MOCK-WEB1",
+                    },
+                )
+            )
         ),
     )
     ma_reg = ProviderRegistry(
@@ -164,9 +203,84 @@ def test_duffel_skipped_and_mock_airline_blocks_demo_web() -> None:
         notifier=FakeNotifier(),
         clock=clock,
     )
+
+    # Wrong session rejected
     with pytest.raises(DemoApprovalNotAllowedError):
         book_option(
             booking_id=res.booking.booking_id,
+            option_id="ma_1",
+            channel=ApprovalChannel.DEMO_WEB,
+            actor_id="visitor",
+            session_id="sess_wrong",
+            repo=repo,
+            registry=ma_reg,
+            payments=FakePayments(),
+            notifier=FakeNotifier(),
+            clock=clock,
+        )
+
+    # Real provider MUST remain blocked even in demo mode with matching session
+    real_reg = ProviderRegistry(
+        AppConfig(demo_mode=True, flight_provider="real_airline", bus_provider="fake"),
+        flight_providers={
+            "real_airline": FakeFlightProvider(provider_name="real_airline"),
+            "mock_airline": ma,
+        },
+        bus_providers={"fake": FakeBusProvider()},
+    )
+    with pytest.raises(DemoApprovalNotAllowedError):
+        book_option(
+            booking_id=res.booking.booking_id,
+            option_id="ma_1",
+            channel=ApprovalChannel.DEMO_WEB,
+            actor_id="visitor",
+            session_id="sess_1",
+            repo=repo,
+            registry=real_reg,
+            payments=FakePayments(),
+            notifier=FakeNotifier(),
+            clock=clock,
+        )
+
+    # demo_mode=False rejected
+    prod_reg = ProviderRegistry(
+        AppConfig(demo_mode=False, flight_provider="mock_airline", bus_provider="fake"),
+        flight_providers={"mock_airline": ma},
+        bus_providers={"fake": FakeBusProvider()},
+    )
+    with pytest.raises(DemoApprovalNotAllowedError):
+        book_option(
+            booking_id=res.booking.booking_id,
+            option_id="ma_1",
+            channel=ApprovalChannel.DEMO_WEB,
+            actor_id="visitor",
+            session_id="sess_1",
+            repo=repo,
+            registry=prod_reg,
+            payments=FakePayments(),
+            notifier=FakeNotifier(),
+            clock=clock,
+        )
+
+    # Non-demo trip rejected
+    repo.save_trip(_trip(trip_id="t_nondemo", is_demo=False), _rules())
+    nd_res = handle_cancellation(
+        DisruptionEvent(
+            event_id="ev_nd",
+            trip_id="t_nondemo",
+            flight_number="AI101",
+            flight_date=TRIP_DATE,
+            status="CANCELLED",
+            occurred_at_utc=BASE,
+        ),
+        repo=repo,
+        registry=ma_reg,
+        notifier=FakeNotifier(),
+        clock=clock,
+    )
+    with pytest.raises(DemoApprovalNotAllowedError):
+        book_option(
+            booking_id=nd_res.booking.booking_id,
             option_id="ma_1",
             channel=ApprovalChannel.DEMO_WEB,
             actor_id="visitor",
@@ -177,6 +291,22 @@ def test_duffel_skipped_and_mock_airline_blocks_demo_web() -> None:
             notifier=FakeNotifier(),
             clock=clock,
         )
+
+    # Matching session + demo_mode=True + demo trip + mock_airline SUCCEEDS
+    ok = book_option(
+        booking_id=res.booking.booking_id,
+        option_id="ma_1",
+        channel=ApprovalChannel.DEMO_WEB,
+        actor_id="visitor",
+        session_id="sess_1",
+        repo=repo,
+        registry=ma_reg,
+        payments=FakePayments(),
+        notifier=FakeNotifier(),
+        clock=clock,
+    )
+    assert ok.status == "confirmed"
+    assert ok.booking.provider_booking_ref == "MOCK-WEB1"
     ma.close()
 
 

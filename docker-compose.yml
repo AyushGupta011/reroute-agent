@@ -30,9 +30,9 @@ services:
       context: .
       dockerfile: mock_airline/Dockerfile
     environment:
-      MOCK_AIRLINE_ADMIN_ENABLED: ${MOCK_AIRLINE_ADMIN_ENABLED:-true}
-    ports:
-      - "${MOCK_AIRLINE_PORT:-8090}:8090"
+      MOCK_AIRLINE_ADMIN_ENABLED: ${MOCK_AIRLINE_ADMIN_ENABLED:-false}
+    expose:
+      - "8090"
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health')\""]
       interval: 5s

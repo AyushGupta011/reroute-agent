@@ -115,7 +115,7 @@ def create_mock_airline_app(*, admin_enabled: bool | None = None) -> FastAPI:
     allow_admin = (
         admin_enabled
         if admin_enabled is not None
-        else os.environ.get("MOCK_AIRLINE_ADMIN_ENABLED", "true").lower() == "true"
+        else os.environ.get("MOCK_AIRLINE_ADMIN_ENABLED", "false").lower() == "true"
     )
     app = FastAPI(title="Mock Airline HTTP Service (MOCK)", version="1.0.0")
     lock = threading.RLock()
