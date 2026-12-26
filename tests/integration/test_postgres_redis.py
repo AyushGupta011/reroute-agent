@@ -26,6 +26,7 @@ from app.adapters import (
     FakeFlightProvider,
     FakeNotifier,
 )
+from app.adapters.callback_store import PostgresCallbackStore
 from app.adapters.db_models import BookingRow, OutboxEventRow
 from app.adapters.postgres_payments import PostgresSimulatedPayments
 from app.adapters.postgres_repository import (
@@ -115,7 +116,7 @@ def pg_env():
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE simulated_payment_ops, simulated_payments, "
+                "TRUNCATE TABLE telegram_callbacks, simulated_payment_ops, simulated_payments, "
                 "outbox_events, audit_events, bookings, disruptions, "
                 "processed_events, trips CASCADE"
             )
@@ -823,3 +824,32 @@ def test_killed_worker_mid_booking_and_mid_capture(pg_env) -> None:
     assert isinstance(
         PaymentResult(success=True, status=PaymentStatus.HELD), PaymentResult
     )
+
+
+def test_postgres_callback_store_single_use_and_lease_renewal(pg_env) -> None:
+    res = _create_searched(pg_env, event_id="ev_cb_pg")
+    store = PostgresCallbackStore(pg_env["engine"])
+    tok = store.create_token(
+        booking_id=res.booking.booking_id,
+        booking_version=res.booking.version,
+        option_id="f1",
+        expected_telegram_user_id="tg_100",
+        expires_at_utc=BASE + timedelta(minutes=10),
+    )
+    assert len(f"ap:{tok.token}".encode()) <= 64
+    assert store.mark_used(tok.token, now_utc=BASE) is True
+    assert store.mark_used(tok.token, now_utc=BASE) is False
+
+    claimed = pg_env["repo"].claim_booking_lease(
+        res.booking.booking_id, owner="w_renew", now_utc=BASE, lease_ttl_seconds=60
+    )
+    assert claimed is not None
+    assert pg_env["repo"].renew_booking_lease(
+        res.booking.booking_id,
+        owner="w_renew",
+        now_utc=BASE + timedelta(seconds=30),
+        lease_ttl_seconds=60,
+    ) is True
+    renewed = pg_env["repo"].get_booking(res.booking.booking_id)
+    assert renewed.lease_expires_at_utc == BASE + timedelta(seconds=90)
+    assert renewed.version == claimed.version

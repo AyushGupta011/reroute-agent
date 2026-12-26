@@ -27,6 +27,11 @@ class ProviderRegistry:
 
     def get_flight_provider(self) -> FlightProviderPort:
         name = self._config.flight_provider
+        if name == "duffel_test":
+            raise ProviderConfigError(
+                "Duffel adapter is skipped in this build (use 'fake' or 'mock_airline'); "
+                "any future Duffel adapter must require a duffel_test_ token"
+            )
         provider = self._flight_providers.get(name)
         if provider is None:
             raise ProviderConfigError(

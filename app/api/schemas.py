@@ -57,6 +57,8 @@ class CreateTripRequest(BaseModel):
 class OptionOut(BaseModel):
     option_id: str
     provider: str
+    is_mock: bool
+    provider_label: str
     mode: str
     carrier: str
     service_code: str
@@ -103,6 +105,9 @@ class TripOut(BaseModel):
     user_id: str
     passenger_name: str
     is_demo: bool
+    flight_provider: str
+    bus_provider: str
+    data_source_notice: str
     rules: dict[str, Any]
     bookings: list[BookingOut]
 

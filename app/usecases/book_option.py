@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from dataclasses import dataclass
 from typing import Literal
 from uuid import uuid4
@@ -508,7 +510,29 @@ def book_option(
         )
 
         # Single configured provider call — never falls back to another provider.
-        attempt = _call_provider_book(provider, fresh_option, trip, in_flight.idempotency_key)
+        # Renew lease in the background while a slow provider call is in flight.
+        stop_renew = threading.Event()
+        renew_interval = max(0.2, registry.config.lease_ttl_seconds / 3.0)
+
+        def _renew_loop() -> None:
+            while not stop_renew.wait(renew_interval):
+                with contextlib.suppress(Exception):
+                    repo.renew_booking_lease(
+                        in_flight.booking_id,
+                        owner=owner,
+                        now_utc=clock.now_utc(),
+                        lease_ttl_seconds=registry.config.lease_ttl_seconds,
+                    )
+
+        renew_thread = threading.Thread(target=_renew_loop, daemon=True)
+        renew_thread.start()
+        try:
+            attempt = _call_provider_book(
+                provider, fresh_option, trip, in_flight.idempotency_key
+            )
+        finally:
+            stop_renew.set()
+            renew_thread.join(timeout=1.0)
         finish_now = clock.now_utc()
 
         if attempt.outcome is BookingOutcome.CONFIRMED:

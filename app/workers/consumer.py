@@ -132,7 +132,14 @@ def run_worker_forever(sweep_interval_seconds: float = 5.0) -> None:
     container = build_default_container()
     processor = JobProcessor(container)
     last_sweep = 0.0
-    logger.info("Worker started (queue=%s)", container.settings.redis_queue_key)
+    tg_offset: int | None = None
+    logger.info(
+        "Worker started (queue=%s, flight_provider=%s, telegram=%s, aeroapi=%s)",
+        container.settings.redis_queue_key,
+        container.settings.flight_provider,
+        bool(container.telegram_poller and container.telegram_poller.enabled),
+        bool(container.aeroapi and container.aeroapi.enabled),
+    )
 
     while True:
         try:
@@ -146,6 +153,11 @@ def run_worker_forever(sweep_interval_seconds: float = 5.0) -> None:
                 if job is not None:
                     outcome = processor.process_job(job)
                     logger.info("Processed job %s -> %s", job.get("event_type"), outcome)
+
+            if container.telegram_poller is not None and container.telegram_poller.enabled:
+                tg_offset, cb_results = container.telegram_poller.poll_once(offset=tg_offset)
+                for res in cb_results:
+                    logger.info("Telegram callback handled -> %s", res.outcome)
 
             now_mono = time.monotonic()
             if now_mono - last_sweep >= sweep_interval_seconds:

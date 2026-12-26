@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 ORM models for Postgres persistence, outbox, and simulated payments."""
+"""SQLAlchemy 2.0 ORM models for Postgres persistence, outbox, callbacks, and payments."""
 
 from __future__ import annotations
 
@@ -46,7 +46,6 @@ class TripRow(Base):
     is_demo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     session_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
 
-    # Embedded UserRules
     max_price_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     max_price_currency: Mapped[str] = mapped_column(String(3), nullable=False)
     latest_arrival_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -237,4 +236,22 @@ class SimulatedPaymentOpRow(Base):
     success: Mapped[bool] = mapped_column(Boolean, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class TelegramCallbackRow(Base):
+    __tablename__ = "telegram_callbacks"
+
+    token: Mapped[str] = mapped_column(String(64), primary_key=True)
+    booking_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("bookings.booking_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    booking_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    option_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    expected_telegram_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

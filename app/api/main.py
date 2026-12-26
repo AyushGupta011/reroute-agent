@@ -40,10 +40,35 @@ from app.domain.time_utils import format_ist
 from app.usecases.handle_cancellation import handle_cancellation
 
 
+def _is_mock_provider(provider: str) -> bool:
+    return provider in {"fake", "mock_airline"}
+
+
+def _provider_label(provider: str) -> str:
+    if provider == "mock_airline":
+        return "MOCK AIRLINE SERVICE — NOT A REAL BOOKING"
+    if provider == "fake":
+        return "MOCK/FAKE DATA — NOT A REAL BOOKING"
+    return provider
+
+
+def _data_source_notice(c: AppContainer) -> str:
+    fp = c.settings.flight_provider
+    bp = c.settings.bus_provider
+    if _is_mock_provider(fp) or _is_mock_provider(bp):
+        return (
+            f"MOCK/SIMULATED DATA ONLY (flights={fp}, buses={bp}) — "
+            "no real bookings or real payments are made."
+        )
+    return f"Active providers: flights={fp}, buses={bp}"
+
+
 def _option_out(opt: Option) -> OptionOut:
     return OptionOut(
         option_id=opt.option_id,
         provider=opt.provider,
+        is_mock=_is_mock_provider(opt.provider),
+        provider_label=_provider_label(opt.provider),
         mode=opt.mode.value,
         carrier=opt.carrier,
         service_code=opt.service_code,
@@ -86,6 +111,33 @@ def _booking_out(b: Booking) -> BookingOut:
     )
 
 
+def _trip_out(trip: Trip, rules: UserRules, bookings: list[Booking], c: AppContainer) -> TripOut:
+    return TripOut(
+        trip_id=trip.trip_id,
+        flight_number=trip.flight_number,
+        flight_date=trip.flight_date.isoformat(),
+        origin=trip.origin,
+        destination=trip.destination,
+        scheduled_arrival_utc=trip.scheduled_arrival_utc.isoformat(),
+        scheduled_arrival_ist=format_ist(trip.scheduled_arrival_utc),
+        user_id=trip.user_id,
+        passenger_name=trip.passenger_name,
+        is_demo=trip.is_demo,
+        flight_provider=c.settings.flight_provider,
+        bus_provider=c.settings.bus_provider,
+        data_source_notice=_data_source_notice(c),
+        rules={
+            "max_price_amount": str(rules.max_price.amount),
+            "max_price_currency": rules.max_price.currency,
+            "latest_arrival_utc": rules.latest_arrival_utc.isoformat(),
+            "latest_arrival_ist": format_ist(rules.latest_arrival_utc),
+            "allowed_modes": sorted(m.value for m in rules.allowed_modes),
+            "buffer_minutes": rules.buffer_minutes,
+        },
+        bookings=[_booking_out(b) for b in bookings],
+    )
+
+
 def _extract_session_id(request: Request) -> str | None:
     header = request.headers.get(DEMO_SESSION_HEADER)
     if header and header.strip():
@@ -115,7 +167,7 @@ ContainerDep = Annotated[AppContainer, Depends(_get_container)]
 
 
 def create_app(container: AppContainer | None = None) -> FastAPI:
-    app = FastAPI(title="Travel Disruption Recovery Agent", version="0.2.0")
+    app = FastAPI(title="Travel Disruption Recovery Agent", version="0.3.0")
     app.state.container = container or build_default_container()
 
     def enforce_rate_limit(
@@ -138,7 +190,19 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 redis_ok = c.queue.ping()
             except Exception:
                 redis_ok = False
-        return {"status": "ok", "redis_ok": redis_ok, "demo_mode": c.settings.demo_mode}
+        return {
+            "status": "ok",
+            "redis_ok": redis_ok,
+            "demo_mode": c.settings.demo_mode,
+            "flight_provider": c.settings.flight_provider,
+            "bus_provider": c.settings.bus_provider,
+            "mock_mode": (
+                _is_mock_provider(c.settings.flight_provider)
+                or _is_mock_provider(c.settings.bus_provider)
+            ),
+            "telegram_enabled": bool(c.telegram_poller and c.telegram_poller.enabled),
+            "aeroapi_enabled": bool(c.aeroapi and c.aeroapi.enabled),
+        }
 
     @app.post(
         "/trips",
@@ -192,27 +256,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         c.repo.save_trip(trip, rules)
-        return TripOut(
-            trip_id=trip.trip_id,
-            flight_number=trip.flight_number,
-            flight_date=trip.flight_date.isoformat(),
-            origin=trip.origin,
-            destination=trip.destination,
-            scheduled_arrival_utc=trip.scheduled_arrival_utc.isoformat(),
-            scheduled_arrival_ist=format_ist(trip.scheduled_arrival_utc),
-            user_id=trip.user_id,
-            passenger_name=trip.passenger_name,
-            is_demo=trip.is_demo,
-            rules={
-                "max_price_amount": str(rules.max_price.amount),
-                "max_price_currency": rules.max_price.currency,
-                "latest_arrival_utc": rules.latest_arrival_utc.isoformat(),
-                "latest_arrival_ist": format_ist(rules.latest_arrival_utc),
-                "allowed_modes": sorted(m.value for m in rules.allowed_modes),
-                "buffer_minutes": rules.buffer_minutes,
-            },
-            bookings=[],
-        )
+        return _trip_out(trip, rules, [], c)
 
     @app.get(
         "/trips/{trip_id}",
@@ -230,27 +274,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trip not found")
         _check_demo_access(trip, request)
         bookings = c.repo.list_bookings_for_trip(trip_id)
-        return TripOut(
-            trip_id=trip.trip_id,
-            flight_number=trip.flight_number,
-            flight_date=trip.flight_date.isoformat(),
-            origin=trip.origin,
-            destination=trip.destination,
-            scheduled_arrival_utc=trip.scheduled_arrival_utc.isoformat(),
-            scheduled_arrival_ist=format_ist(trip.scheduled_arrival_utc),
-            user_id=trip.user_id,
-            passenger_name=trip.passenger_name,
-            is_demo=trip.is_demo,
-            rules={
-                "max_price_amount": str(rules.max_price.amount),
-                "max_price_currency": rules.max_price.currency,
-                "latest_arrival_utc": rules.latest_arrival_utc.isoformat(),
-                "latest_arrival_ist": format_ist(rules.latest_arrival_utc),
-                "allowed_modes": sorted(m.value for m in rules.allowed_modes),
-                "buffer_minutes": rules.buffer_minutes,
-            },
-            bookings=[_booking_out(b) for b in bookings],
-        )
+        return _trip_out(trip, rules, bookings, c)
 
     @app.get(
         "/trips/{trip_id}/timeline",

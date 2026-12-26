@@ -54,6 +54,15 @@ class RepositoryPort(Protocol):
         expected_states: set[BookingState] | None = None,
     ) -> Booking | None: ...
 
+    def renew_booking_lease(
+        self,
+        booking_id: str,
+        *,
+        owner: str,
+        now_utc: datetime,
+        lease_ttl_seconds: int,
+    ) -> bool: ...
+
     def release_booking_lease(self, booking_id: str, *, owner: str) -> None: ...
 
     def get_booking(self, booking_id: str) -> Booking | None: ...

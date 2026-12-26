@@ -536,6 +536,25 @@ class PostgresRepository:
             row = session.scalar(stmt)
             return _row_to_booking(row) if row is not None else None
 
+    def renew_booking_lease(
+        self,
+        booking_id: str,
+        *,
+        owner: str,
+        now_utc: datetime,
+        lease_ttl_seconds: int,
+    ) -> bool:
+        now = ensure_utc(now_utc)
+        expires = now + timedelta(seconds=lease_ttl_seconds)
+        stmt = (
+            update(BookingRow)
+            .where(BookingRow.booking_id == booking_id, BookingRow.lease_owner == owner)
+            .values(lease_expires_at_utc=expires)
+        )
+        with self._session() as session, session.begin():
+            result = session.execute(stmt)
+            return result.rowcount == 1
+
     def release_booking_lease(self, booking_id: str, *, owner: str) -> None:
         stmt = (
             update(BookingRow)

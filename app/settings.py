@@ -17,13 +17,16 @@ class Settings(BaseSettings):
     demo_mode: bool = True
     log_level: str = "INFO"
 
+    # fake | mock_airline (duffel_test intentionally disabled in this build)
     flight_provider: str = "fake"
     flight_status_provider: str = "fake"
     bus_provider: str = "fake"
 
     approval_ttl_seconds: int = Field(default=600, gt=0)
-    stale_booking_threshold_seconds: int = Field(default=60, gt=0)
-    lease_ttl_seconds: int = Field(default=60, gt=0)
+    # Must be strictly less than lease_ttl_seconds and stale_booking_threshold_seconds.
+    provider_timeout_seconds: int = Field(default=130, gt=0)
+    stale_booking_threshold_seconds: int = Field(default=180, gt=0)
+    lease_ttl_seconds: int = Field(default=180, gt=0)
     max_unknown_status_checks: int = Field(default=3, ge=1)
     max_payment_settlement_attempts: int = Field(default=3, ge=1)
 
@@ -31,12 +34,20 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     redis_queue_key: str = "travel:jobs"
 
+    mock_airline_base_url: str = "http://localhost:8090"
+
     webhook_hmac_secret: str = "dev-webhook-secret-change-me"
     session_secret: str = "dev-session-secret-change-me"
     rate_limit_requests_per_minute: int = Field(default=60, gt=0)
 
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
+
+    telegram_bot_token: str = ""
+    telegram_poll_timeout_seconds: int = Field(default=25, gt=0)
+
+    aeroapi_api_key: str = ""
+    aeroapi_poll_interval_seconds: int = Field(default=300, gt=0)
 
     def to_domain_config(self) -> AppConfig:
         return AppConfig(
@@ -46,6 +57,7 @@ class Settings(BaseSettings):
             flight_status_provider=self.flight_status_provider,
             bus_provider=self.bus_provider,
             approval_ttl_seconds=self.approval_ttl_seconds,
+            provider_timeout_seconds=self.provider_timeout_seconds,
             stale_booking_threshold_seconds=self.stale_booking_threshold_seconds,
             lease_ttl_seconds=self.lease_ttl_seconds,
             max_status_checks=self.max_unknown_status_checks,

@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-travel}
       POSTGRES_DB: ${POSTGRES_DB:-travel_recovery}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${POSTGRES_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -24,6 +24,20 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+
+  mock_airline:
+    build:
+      context: .
+      dockerfile: mock_airline/Dockerfile
+    environment:
+      MOCK_AIRLINE_ADMIN_ENABLED: ${MOCK_AIRLINE_ADMIN_ENABLED:-true}
+    ports:
+      - "${MOCK_AIRLINE_PORT:-8090}:8090"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health')\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   migrate:
     build: .
@@ -44,6 +58,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-travel}:${POSTGRES_PASSWORD:-travel}@postgres:5432/${POSTGRES_DB:-travel_recovery}
       REDIS_URL: redis://redis:6379/0
+      MOCK_AIRLINE_BASE_URL: http://mock_airline:8090
       DEMO_MODE: ${DEMO_MODE:-true}
       FLIGHT_PROVIDER: ${FLIGHT_PROVIDER:-fake}
       FLIGHT_STATUS_PROVIDER: ${FLIGHT_STATUS_PROVIDER:-fake}
@@ -55,6 +70,8 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+      mock_airline:
+        condition: service_healthy
 
   worker:
     build: .
@@ -65,6 +82,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-travel}:${POSTGRES_PASSWORD:-travel}@postgres:5432/${POSTGRES_DB:-travel_recovery}
       REDIS_URL: redis://redis:6379/0
+      MOCK_AIRLINE_BASE_URL: http://mock_airline:8090
       DEMO_MODE: ${DEMO_MODE:-true}
       FLIGHT_PROVIDER: ${FLIGHT_PROVIDER:-fake}
       FLIGHT_STATUS_PROVIDER: ${FLIGHT_STATUS_PROVIDER:-fake}
@@ -73,6 +91,8 @@ services:
       migrate:
         condition: service_completed_successfully
       redis:
+        condition: service_healthy
+      mock_airline:
         condition: service_healthy
 
 volumes:

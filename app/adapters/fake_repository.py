@@ -152,6 +152,23 @@ class InMemoryRepository:
             self._bookings[booking_id] = claimed
             return claimed
 
+    def renew_booking_lease(
+        self,
+        booking_id: str,
+        *,
+        owner: str,
+        now_utc: datetime,
+        lease_ttl_seconds: int,
+    ) -> bool:
+        now = ensure_utc(now_utc)
+        expires = now + timedelta(seconds=lease_ttl_seconds)
+        with self._lock:
+            current = self._bookings.get(booking_id)
+            if current is None or current.lease_owner != owner:
+                return False
+            self._bookings[booking_id] = replace(current, lease_expires_at_utc=expires)
+            return True
+
     def release_booking_lease(self, booking_id: str, *, owner: str) -> None:
         with self._lock:
             current = self._bookings.get(booking_id)

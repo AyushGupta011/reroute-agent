@@ -1,6 +1,7 @@
 """Port interfaces (Clean Architecture boundaries). Depend only on app.domain."""
 
 from app.ports.bus_provider import BusProviderPort
+from app.ports.callback_store import CallbackStorePort, CallbackToken
 from app.ports.clock import ClockPort
 from app.ports.flight_provider import FlightProviderPort
 from app.ports.flight_status import FlightStatusPort
@@ -22,6 +23,8 @@ __all__ = [
     "BookingLookupResult",
     "BookingOutcome",
     "BusProviderPort",
+    "CallbackStorePort",
+    "CallbackToken",
     "ClockPort",
     "FlightProviderPort",
     "FlightStatusPort",
