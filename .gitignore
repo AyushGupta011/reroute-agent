@@ -19,6 +19,7 @@ htmlcov/
 web/node_modules/
 web/.next/
 web/out/
+*.tsbuildinfo
 
 # Local data / IDE
 *.db
