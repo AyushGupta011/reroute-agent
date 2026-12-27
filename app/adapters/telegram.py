@@ -1,25 +1,36 @@
 """Telegram Bot API notifier and long-polling approval callback handler.
 
 Uses opaque single-use tokens stored server-side (<= 64 bytes callback_data limit).
+Messages use parse_mode="HTML" with strict escaping of all dynamic text.
 Full TLS verification is always enabled.
 """
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 import httpx
 
 from app.domain.errors import UnauthorizedApprovalError
-from app.domain.models import ApprovalChannel, Booking, Option, Trip
+from app.domain.models import (
+    ApprovalChannel,
+    Booking,
+    Option,
+    PaymentStatus,
+    TravelMode,
+    Trip,
+)
 from app.domain.money import FxRates, Money
 from app.domain.ranking import RankedOption
 from app.domain.states import BookingState
-from app.domain.time_utils import format_ist
+from app.domain.time_utils import to_ist
 from app.ports.callback_store import CallbackStorePort
 from app.ports.clock import ClockPort
 from app.ports.notifier import NotifierPort
@@ -35,6 +46,9 @@ CALLBACK_PREFIX = "ap:"
 MAX_CALLBACK_BYTES = 64
 
 _BOT_TOKEN_PATH_RE = re.compile(r"(/file)?/bot[^/\s?#]+")
+_MOCK_SUFFIX_RE = re.compile(r"\s*\(mock\)\s*$", re.IGNORECASE)
+_MOCK_PROVIDERS = frozenset({"fake", "mock_airline"})
+_MOCK_FOOTER = "🧪 <i>Mock data: no real booking or payment</i>"
 
 
 class TelegramAPIError(RuntimeError):
@@ -87,6 +101,83 @@ def configure_telegram_logging(token: str = "") -> None:
             target.addFilter(redactor)
 
 
+def _esc(value: object) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def _format_price(money: Money) -> str:
+    amt = money.amount
+    if money.currency == "INR":
+        if amt == amt.to_integral_value():
+            return f"₹{int(amt):,}"
+        return f"₹{amt:,.2f}"
+    if amt == amt.to_integral_value():
+        return f"{money.currency} {int(amt):,}"
+    return f"{money.currency} {Decimal(amt):,.2f}"
+
+
+def _format_day(d: date) -> str:
+    return f"{d.day} {d.strftime('%b')}"
+
+
+def _format_ist_time(dt_utc: datetime, *, ref_date: date) -> str:
+    ist = to_ist(dt_utc)
+    hhmm = ist.strftime("%H:%M")
+    if ist.date() != ref_date:
+        return f"{hhmm} ({_format_day(ist.date())})"
+    return hhmm
+
+
+def _display_carrier(option: Option) -> str:
+    if option.provider in _MOCK_PROVIDERS:
+        return _MOCK_SUFFIX_RE.sub("", option.carrier).strip() or option.carrier
+    return option.carrier
+
+
+def _mode_emoji(mode: TravelMode) -> str:
+    return "🚌" if mode is TravelMode.BUS else "✈️"
+
+
+def _transfer_label(transfers: int) -> str:
+    if transfers == 0:
+        return "Direct"
+    if transfers == 1:
+        return "1 transfer"
+    return f"{transfers} transfers"
+
+
+def _format_option_block(idx: int, item: RankedOption, *, ref_date: date) -> str:
+    opt = item.option
+    carrier = _esc(_display_carrier(opt))
+    code = _esc(opt.service_code)
+    icon = _mode_emoji(opt.mode)
+    dep = _esc(_format_ist_time(opt.departure_utc, ref_date=ref_date))
+    arr = _esc(_format_ist_time(item.door_to_door_arrival_utc, ref_date=ref_date))
+    price = _esc(_format_price(item.converted_price))
+    transfers = _esc(_transfer_label(opt.transfers))
+    return (
+        f"<b>{idx}. {carrier} {code}</b> {icon}\n"
+        f"🕒 {dep} departure · {arr} at destination\n"
+        f"💰 {price} · {transfers}"
+    )
+
+
+def _has_mock_options(ranked_options: Sequence[RankedOption]) -> bool:
+    return any(item.option.provider in _MOCK_PROVIDERS for item in ranked_options)
+
+
+def _payment_outcome_sentence(status: PaymentStatus) -> str:
+    if status is PaymentStatus.RELEASED:
+        return "Simulated payment hold was released."
+    if status is PaymentStatus.REFUNDED:
+        return "Simulated payment was refunded."
+    if status is PaymentStatus.NONE:
+        return "No simulated payment was charged or held."
+    if status is PaymentStatus.HELD:
+        return "Simulated payment hold is still pending release (we will retry automatically)."
+    return "Simulated payment was captured and needs refund processing."
+
+
 @dataclass(frozen=True, slots=True)
 class CallbackHandlingResult:
     outcome: str
@@ -109,6 +200,7 @@ class TelegramNotifier:
         configure_telegram_logging(self._bot_token)
         self._callbacks = callback_store
         self._api_url = f"{api_base_url.rstrip('/')}/bot{self._bot_token}"
+        self._sent_messages: dict[str, tuple[str, int]] = {}
         self._client = httpx.Client(
             timeout=timeout_seconds,
             trust_env=False,
@@ -122,16 +214,25 @@ class TelegramNotifier:
     def close(self) -> None:
         self._client.close()
 
+    def remember_message(self, booking_id: str, chat_id: str, message_id: int) -> None:
+        """Record the options message coordinates so later edits can remove its buttons."""
+        self._sent_messages[booking_id] = (chat_id, message_id)
+
     def _send_message(
         self,
         chat_id: str | None,
         text: str,
         *,
         reply_markup: dict[str, Any] | None = None,
-    ) -> None:
+        booking_id: str | None = None,
+    ) -> int | None:
         if not self.enabled or not chat_id:
-            return
-        payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+            return None
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+        }
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         try:
@@ -140,6 +241,45 @@ class TelegramNotifier:
         except httpx.HTTPError as exc:
             safe_msg = redact_telegram_token(str(exc), self._bot_token)
             raise TelegramAPIError(f"Telegram sendMessage failed: {safe_msg}") from None
+
+        try:
+            message_id = resp.json().get("result", {}).get("message_id")
+        except Exception:
+            message_id = None
+        if booking_id and isinstance(message_id, int):
+            self._sent_messages[booking_id] = (chat_id, message_id)
+            return message_id
+        return None
+
+    def _edit_or_send(
+        self,
+        chat_id: str | None,
+        booking_id: str,
+        text: str,
+        *,
+        remove_buttons: bool = False,
+    ) -> None:
+        if not self.enabled or not chat_id:
+            return
+        saved = self._sent_messages.pop(booking_id, None)
+        if saved is None:
+            self._send_message(chat_id, text)
+            return
+        saved_chat_id, message_id = saved
+        payload: dict[str, Any] = {
+            "chat_id": saved_chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+        }
+        if remove_buttons:
+            payload["reply_markup"] = {"inline_keyboard": []}
+        try:
+            resp = self._client.post(f"{self._api_url}/editMessageText", json=payload)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            safe_msg = redact_telegram_token(str(exc), self._bot_token)
+            raise TelegramAPIError(f"Telegram editMessageText failed: {safe_msg}") from None
 
     def _build_option_keyboard(
         self,
@@ -150,7 +290,7 @@ class TelegramNotifier:
         if not trip.linked_telegram_user_id or booking.approval_expires_at_utc is None:
             return None
         rows: list[list[dict[str, str]]] = []
-        for idx, item in enumerate(ranked_options, start=1):
+        for item in ranked_options:
             tok = self._callbacks.create_token(
                 booking_id=booking.booking_id,
                 booking_version=booking.version,
@@ -161,19 +301,39 @@ class TelegramNotifier:
             cb_data = f"{CALLBACK_PREFIX}{tok.token}"
             if len(cb_data.encode("utf-8")) > MAX_CALLBACK_BYTES:
                 raise ValueError("callback_data exceeds Telegram 64-byte limit")
-            tag = " [MOCK]" if item.option.provider in {"fake", "mock_airline"} else ""
+            carrier = _display_carrier(item.option)
+            price = _format_price(item.converted_price)
             rows.append(
                 [
                     {
-                        "text": (
-                            f"Approve #{idx}: {item.option.service_code} "
-                            f"({item.converted_price}){tag}"
-                        ),
+                        "text": f"✅ Book {carrier} · {price}",
                         "callback_data": cb_data,
                     }
                 ]
             )
         return {"inline_keyboard": rows}
+
+    def _format_options_message(
+        self,
+        header_lines: Sequence[str],
+        trip: Trip,
+        booking: Booking,
+        ranked_options: Sequence[RankedOption],
+    ) -> str:
+        ref_date = trip.flight_date
+        blocks = ["\n".join(header_lines)]
+        for idx, item in enumerate(ranked_options, start=1):
+            blocks.append(_format_option_block(idx, item, ref_date=ref_date))
+
+        footer: list[str] = []
+        if booking.approval_expires_at_utc is not None:
+            exp_text = _format_ist_time(booking.approval_expires_at_utc, ref_date=ref_date)
+            footer.append(f"⏳ Approve by {_esc(exp_text)} IST")
+        if _has_mock_options(ranked_options):
+            footer.append(_MOCK_FOOTER)
+        if footer:
+            blocks.append("\n".join(footer))
+        return "\n\n".join(blocks)
 
     def send_options(
         self,
@@ -182,25 +342,32 @@ class TelegramNotifier:
         ranked_options: Sequence[RankedOption],
         explanation: str,
     ) -> None:
-        expiry_ist = (
-            format_ist(booking.approval_expires_at_utc)
-            if booking.approval_expires_at_utc
-            else "in 10 min"
-        )
-        lines = [
-            f"Flight {trip.flight_number} ({trip.origin}->{trip.destination}) cancelled.",
-            "MOCK/TEST MODE — no real ticket will be issued.",
-            explanation,
-            f"Approval expires: {expiry_ist}",
+        header = [
+            f"✈️ <b>Flight {_esc(trip.flight_number)} cancelled</b>",
+            (
+                f"{_esc(trip.origin)} → {_esc(trip.destination)} · "
+                f"{_esc(_format_day(trip.flight_date))}"
+            ),
         ]
+        text = self._format_options_message(header, trip, booking, ranked_options)
         kb = self._build_option_keyboard(trip, booking, ranked_options)
-        self._send_message(trip.linked_telegram_user_id, "\n".join(lines), reply_markup=kb)
-
-    def send_no_options(self, trip: Trip, booking: Booking, reason: str) -> None:
         self._send_message(
             trip.linked_telegram_user_id,
-            f"No replacement options found for {trip.flight_number}: {reason} Nothing booked.",
+            text,
+            reply_markup=kb,
+            booking_id=booking.booking_id,
         )
+
+    def send_no_options(self, trip: Trip, booking: Booking, reason: str) -> None:
+        text = (
+            f"✈️ <b>Flight {_esc(trip.flight_number)} cancelled</b>\n"
+            f"{_esc(trip.origin)} → {_esc(trip.destination)} · "
+            f"{_esc(_format_day(trip.flight_date))}\n\n"
+            f"No replacement options matched your rules.\n"
+            f"{_esc(reason)}\n"
+            "Nothing was booked."
+        )
+        self._send_message(trip.linked_telegram_user_id, text)
 
     def send_price_change(
         self,
@@ -210,17 +377,21 @@ class TelegramNotifier:
         new_price: Money,
         ranked_options: Sequence[RankedOption],
     ) -> None:
-        expiry_ist = (
-            format_ist(booking.approval_expires_at_utc)
-            if booking.approval_expires_at_utc
-            else "in 10 min"
-        )
-        text = (
-            f"Price rose from {old_price} to {new_price} during re-check. "
-            f"Please approve again (expires {expiry_ist})."
-        )
+        header = [
+            f"⚠️ <b>Price changed for Flight {_esc(trip.flight_number)}</b>",
+            (
+                f"{_esc(_format_price(old_price))} → {_esc(_format_price(new_price))} "
+                f"· {_esc(trip.origin)} → {_esc(trip.destination)}"
+            ),
+        ]
+        text = self._format_options_message(header, trip, booking, ranked_options)
         kb = self._build_option_keyboard(trip, booking, ranked_options)
-        self._send_message(trip.linked_telegram_user_id, text, reply_markup=kb)
+        self._send_message(
+            trip.linked_telegram_user_id,
+            text,
+            reply_markup=kb,
+            booking_id=booking.booking_id,
+        )
 
     def send_option_unavailable(
         self,
@@ -229,46 +400,108 @@ class TelegramNotifier:
         gone_option: Option,
         ranked_options: Sequence[RankedOption],
     ) -> None:
-        text = (
-            f"Option {gone_option.service_code} is no longer available. "
-            "Please select one of the updated options."
-        )
+        gone_label = f"{_display_carrier(gone_option)} {gone_option.service_code}"
+        header = [
+            f"⚠️ <b>{_esc(gone_label)} is no longer available</b>",
+            f"Updated options for {_esc(trip.origin)} → {_esc(trip.destination)}:",
+        ]
+        text = self._format_options_message(header, trip, booking, ranked_options)
         kb = self._build_option_keyboard(trip, booking, ranked_options)
-        self._send_message(trip.linked_telegram_user_id, text, reply_markup=kb)
-
-    def send_expired(self, trip: Trip, booking: Booking) -> None:
         self._send_message(
             trip.linked_telegram_user_id,
-            f"Approval expired for {trip.flight_number}. Nothing was booked.",
+            text,
+            reply_markup=kb,
+            booking_id=booking.booking_id,
+        )
+
+    def send_expired(self, trip: Trip, booking: Booking) -> None:
+        text = (
+            "⏳ <b>Approval expired</b>\n"
+            f"Flight {_esc(trip.flight_number)} · "
+            f"{_esc(trip.origin)} → {_esc(trip.destination)} · "
+            f"{_esc(_format_day(trip.flight_date))}\n\n"
+            "Nothing was booked and no simulated payment was held."
+        )
+        self._edit_or_send(
+            trip.linked_telegram_user_id,
+            booking.booking_id,
+            text,
+            remove_buttons=True,
         )
 
     def send_booking_confirmed(self, trip: Trip, booking: Booking) -> None:
-        self._send_message(
+        lines = [
+            "✅ <b>Booking confirmed</b>",
+            (
+                f"{_esc(trip.origin)} → {_esc(trip.destination)} · "
+                f"{_esc(_format_day(trip.flight_date))}"
+            ),
+            "",
+        ]
+        is_mock = False
+        if booking.selected_option is not None:
+            opt = booking.selected_option
+            is_mock = opt.provider in _MOCK_PROVIDERS
+            icon = _mode_emoji(opt.mode)
+            carrier = _esc(_display_carrier(opt))
+            code = _esc(opt.service_code)
+            dep = _esc(_format_ist_time(opt.departure_utc, ref_date=trip.flight_date))
+            lines.append(f"<b>{carrier} {code}</b> {icon}")
+            lines.append(f"🕒 {dep} departure")
+            if booking.quoted_price is not None:
+                lines.append(f"💰 {_esc(_format_price(booking.quoted_price))}")
+        ref = _esc(booking.provider_booking_ref or "pending")
+        lines.append(f"🎫 Reference: <code>{ref}</code>")
+        if is_mock:
+            lines.append("")
+            lines.append(_MOCK_FOOTER)
+
+        self._edit_or_send(
             trip.linked_telegram_user_id,
-            f"Booking CONFIRMED (MOCK/TEST) for {trip.flight_number}. "
-            f"Ref: {booking.provider_booking_ref}.",
+            booking.booking_id,
+            "\n".join(lines),
+            remove_buttons=True,
         )
 
     def send_booking_failed(self, trip: Trip, booking: Booking, reason: str) -> None:
-        self._send_message(
-            trip.linked_telegram_user_id,
-            f"Booking FAILED for {trip.flight_number}: {reason}. "
-            f"Payment status: {booking.payment_status.value}.",
-        )
+        payment_note = _payment_outcome_sentence(booking.payment_status)
+        lines = [
+            f"❌ <b>Booking failed for Flight {_esc(trip.flight_number)}</b>",
+            (
+                f"{_esc(trip.origin)} → {_esc(trip.destination)} · "
+                f"{_esc(_format_day(trip.flight_date))}"
+            ),
+            "",
+            f"Reason: {_esc(reason)}",
+            f"💳 {_esc(payment_note)}",
+        ]
+        self._send_message(trip.linked_telegram_user_id, "\n".join(lines))
 
     def send_booking_unknown(self, trip: Trip, booking: Booking) -> None:
-        self._send_message(
-            trip.linked_telegram_user_id,
-            f"Booking status is UNKNOWN for {trip.flight_number}. "
-            "Payment stays held while we verify status.",
-        )
+        lines = [
+            f"⏳ <b>Booking status pending for Flight {_esc(trip.flight_number)}</b>",
+            (
+                f"{_esc(trip.origin)} → {_esc(trip.destination)} · "
+                f"{_esc(_format_day(trip.flight_date))}"
+            ),
+            "",
+            "Checking your booking, please don't book again.",
+            "💳 Simulated payment stays held until the status is confirmed.",
+        ]
+        self._send_message(trip.linked_telegram_user_id, "\n".join(lines))
 
     def send_manual_review_required(self, trip: Trip, booking: Booking) -> None:
-        self._send_message(
-            trip.linked_telegram_user_id,
-            f"Booking for {trip.flight_number} needs manual review. "
-            "Payment remains held; no automatic rebooking will occur.",
-        )
+        lines = [
+            f"⚠️ <b>Manual review needed for Flight {_esc(trip.flight_number)}</b>",
+            (
+                f"{_esc(trip.origin)} → {_esc(trip.destination)} · "
+                f"{_esc(_format_day(trip.flight_date))}"
+            ),
+            "",
+            "Checking your booking, please don't book again.",
+            "💳 Simulated payment remains held; no automatic rebooking will occur.",
+        ]
+        self._send_message(trip.linked_telegram_user_id, "\n".join(lines))
 
 
 class TelegramPoller:
@@ -360,9 +593,9 @@ class TelegramPoller:
             self._answer_callback(cb_id, msg, show_alert=True)
             return CallbackHandlingResult(outcome="wrong_user", message=msg)
 
-        # Reject repeated tap on already-used button.
+        # Repeated tap: short toast only, never sends a new message.
         if tok.used_at_utc is not None:
-            msg = "This approval button was already processed."
+            msg = "Already handled."
             self._answer_callback(cb_id, msg, show_alert=False)
             return CallbackHandlingResult(outcome="repeated_tap", message=msg)
 
@@ -383,9 +616,18 @@ class TelegramPoller:
 
         now = self._clock.now_utc()
         if not self._callbacks.mark_used(tok.token, now_utc=now):
-            msg = "This approval button was already processed."
+            msg = "Already handled."
             self._answer_callback(cb_id, msg, show_alert=False)
             return CallbackHandlingResult(outcome="repeated_tap", message=msg)
+
+        # Remember originating message coordinates so edits remove buttons even after restarts.
+        msg_obj = callback_query.get("message")
+        if isinstance(msg_obj, dict) and hasattr(self._notifier, "remember_message"):
+            chat_obj = msg_obj.get("chat") or {}
+            msg_id = msg_obj.get("message_id")
+            chat_id = chat_obj.get("id")
+            if isinstance(msg_id, int) and chat_id is not None:
+                self._notifier.remember_message(tok.booking_id, str(chat_id), msg_id)
 
         try:
             result = book_option(
@@ -407,14 +649,14 @@ class TelegramPoller:
             return CallbackHandlingResult(outcome="wrong_user", message=msg)
 
         messages = {
-            "confirmed": f"Confirmed (MOCK/TEST): {result.detail or 'OK'}",
-            "expired": "Approval expired. Nothing was booked.",
-            "price_changed": "Price rose; please review and approve the updated option.",
-            "option_unavailable": "Option unavailable; please pick an updated option.",
-            "failed": f"Booking failed: {result.detail or 'payment released'}",
-            "unknown": "Status unknown; payment stays held while we verify.",
-            "already_processed": "Already processed.",
-            "conflict": "Another option is already active or confirmed.",
+            "confirmed": f"Confirmed: {result.detail or 'OK'}",
+            "expired": "Approval expired.",
+            "price_changed": "Price changed; check updated options.",
+            "option_unavailable": "Option unavailable; check updated options.",
+            "failed": "Booking failed.",
+            "unknown": "Checking your booking, please don't book again.",
+            "already_processed": "Already handled.",
+            "conflict": "Already handled.",
         }
         msg = messages.get(result.status, f"Status: {result.status}")
         self._answer_callback(

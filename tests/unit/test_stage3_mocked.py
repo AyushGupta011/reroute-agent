@@ -417,13 +417,20 @@ def test_slow_provider_renews_lease_and_confirms() -> None:
 
 def _make_tg_env():
     sent_messages: list[dict] = []
+    edited_messages: list[dict] = []
     answered: list[dict] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode()) if req.content else {}
         if req.url.path.endswith("/sendMessage"):
             sent_messages.append(body)
-            return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"message_id": 100 + len(sent_messages)}},
+            )
+        if req.url.path.endswith("/editMessageText"):
+            edited_messages.append(body)
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 101}})
         if req.url.path.endswith("/answerCallbackQuery"):
             answered.append(body)
             return httpx.Response(200, json={"ok": True, "result": True})
@@ -466,6 +473,7 @@ def _make_tg_env():
         "notifier": notifier,
         "poller": poller,
         "sent": sent_messages,
+        "edited": edited_messages,
         "answered": answered,
     }
 
@@ -489,7 +497,9 @@ def test_telegram_polling_wrong_user_repeated_tap_expired_forged_and_old_callbac
     buttons = env["sent"][0]["reply_markup"]["inline_keyboard"]
     cb_data = buttons[0][0]["callback_data"]
     assert len(cb_data.encode("utf-8")) <= MAX_CALLBACK_BYTES
-    assert "[MOCK]" in buttons[0][0]["text"]
+    assert buttons[0][0]["text"].startswith("✅ Book ")
+    assert env["sent"][0]["parse_mode"] == "HTML"
+    assert "Mock data: no real booking or payment" in env["sent"][0]["text"]
 
     # Forged callback
     r_forged = env["poller"].handle_callback_query(
@@ -505,19 +515,27 @@ def test_telegram_polling_wrong_user_repeated_tap_expired_forged_and_old_callbac
     assert r_wrong.outcome == "wrong_user"
     assert env["flights"].book_calls == []
 
-    # Legitimate user taps -> confirmed
+    # Legitimate user taps -> confirmed & original message edited with buttons removed
     r_ok = env["poller"].handle_callback_query(
         {"id": "q3", "from": {"id": 42001}, "data": cb_data}
     )
     assert r_ok.outcome == "confirmed"
     assert len(env["flights"].book_calls) == 1
+    assert len(env["edited"]) == 1
+    assert env["edited"][0]["reply_markup"] == {"inline_keyboard": []}
+    assert "Booking confirmed" in env["edited"][0]["text"]
 
-    # Repeated tap -> idempotent, NO second booking
+    # Repeated tap -> short toast ONLY, no new message and no edit
+    sent_before = len(env["sent"])
+    edited_before = len(env["edited"])
     r_rep = env["poller"].handle_callback_query(
         {"id": "q4", "from": {"id": 42001}, "data": cb_data}
     )
     assert r_rep.outcome == "repeated_tap"
     assert len(env["flights"].book_calls) == 1
+    assert len(env["sent"]) == sent_before
+    assert len(env["edited"]) == edited_before
+    assert env["answered"][-1]["show_alert"] is False
 
     # Old callback after price change re-prompt
     env2 = _make_tg_env()
@@ -786,4 +804,196 @@ def test_telegram_token_never_leaks_in_logs_or_errors(caplog: pytest.LogCaptureF
         )
 
     assert secret_token not in caplog.text
+
+
+def test_telegram_html_formatting_escaping_and_button_removal() -> None:
+    from app.domain.models import Booking
+    from app.domain.ranking import RankedOption
+
+    sent: list[dict] = []
+    edited: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode()) if req.content else {}
+        if req.url.path.endswith("/sendMessage"):
+            sent.append(body)
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 777}})
+        if req.url.path.endswith("/editMessageText"):
+            edited.append(body)
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 777}})
+        if req.url.path.endswith("/answerCallbackQuery"):
+            return httpx.Response(200, json={"ok": True, "result": True})
+        return httpx.Response(404)
+
+    callbacks = InMemoryCallbackStore()
+    notifier = TelegramNotifier(
+        bot_token="123:FMT", callback_store=callbacks, transport=httpx.MockTransport(handler)
+    )
+
+    trip = Trip(
+        trip_id="t_fmt",
+        flight_number="AI101",
+        flight_date=date(2026, 12, 27),
+        origin="DEL",
+        destination="BOM",
+        scheduled_arrival_utc=datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+        user_id="u1",
+        linked_telegram_user_id="42001",
+    )
+    # 13:28 UTC = 18:58 IST; 15:58 UTC + 30m d2d = 16:28 UTC = 21:58 IST
+    flt_opt = Option(
+        option_id="flt_1",
+        provider="fake",
+        mode=TravelMode.FLIGHT,
+        carrier="IndiGo (mock)",
+        service_code="6E-204",
+        origin="DEL",
+        destination="BOM",
+        departure_utc=datetime(2026, 12, 27, 13, 28, tzinfo=UTC),
+        arrival_utc=datetime(2026, 12, 27, 15, 58, tzinfo=UTC),
+        price=Money("5400.00", "INR"),
+        seats_available=2,
+        transfers=0,
+    )
+    # Bus arriving next day: 18:00 UTC = 23:30 IST, + 2h = 20:00 UTC = 01:30 (28 Dec) IST
+    bus_opt = Option(
+        option_id="bus_1",
+        provider="fake",
+        mode=TravelMode.BUS,
+        carrier="VRL <Sleeper> & Co",
+        service_code='VRL-"11"',
+        origin="DEL",
+        destination="BOM",
+        departure_utc=datetime(2026, 12, 27, 18, 0, tzinfo=UTC),
+        arrival_utc=datetime(2026, 12, 27, 19, 30, tzinfo=UTC),
+        price=Money("2200.00", "INR"),
+        seats_available=3,
+        transfers=1,
+        transfer_from_dest_minutes=30,
+    )
+    ranked = [
+        RankedOption(
+            option=flt_opt,
+            converted_price=flt_opt.price,
+            door_to_door_arrival_utc=datetime(2026, 12, 27, 16, 28, tzinfo=UTC),
+        ),
+        RankedOption(
+            option=bus_opt,
+            converted_price=bus_opt.price,
+            door_to_door_arrival_utc=datetime(2026, 12, 27, 20, 0, tzinfo=UTC),
+        ),
+    ]
+    now = datetime(2026, 12, 27, 11, 29, tzinfo=UTC)
+    booking = Booking(
+        booking_id="bkg_fmt",
+        disruption_id="dis_fmt",
+        trip_id=trip.trip_id,
+        user_id=trip.user_id,
+        state=BookingState.SEARCHED,
+        idempotency_key="idem_fmt",
+        created_at_utc=now,
+        updated_at_utc=now,
+        approval_expires_at_utc=datetime(2026, 12, 27, 11, 39, tzinfo=UTC),  # 17:09 IST
+        available_options=(flt_opt, bus_opt),
+    )
+
+    notifier.send_options(trip, booking, ranked, "ignored raw explanation")
+    msg = sent[0]
+    assert msg["parse_mode"] == "HTML"
+    text = msg["text"]
+    assert "✈️ <b>Flight AI101 cancelled</b>" in text
+    assert "DEL → BOM · 27 Dec" in text
+    assert "<b>1. IndiGo 6E-204</b> ✈️" in text
+    assert "🕒 18:58 departure · 21:58 at destination" in text
+    assert "💰 ₹5,400 · Direct" in text
+    assert "🚌" in text
+    assert "01:30 (28 Dec) at destination" in text
+    assert "1 transfer" in text
+    assert "⏳ Approve by 17:09 IST" in text
+    assert "🧪 <i>Mock data: no real booking or payment</i>" in text
+    # Strict HTML escaping on dynamic carrier/service_code
+    assert "<Sleeper>" not in text
+    assert "VRL &lt;Sleeper&gt; &amp; Co" in text
+    assert "VRL-&quot;11&quot;" in text
+
+    # One button per row
+    kb = msg["reply_markup"]["inline_keyboard"]
+    assert len(kb) == 2 and len(kb[0]) == 1 and len(kb[1]) == 1
+    assert kb[0][0]["text"] == "✅ Book IndiGo · ₹5,400"
+    assert kb[1][0]["text"] == "✅ Book VRL <Sleeper> & Co · ₹2,200"
+
+    # Confirmation edits original message, shows option & escaped ref, removes buttons
+    confirmed = booking.transition(BookingState.APPROVED, now_utc=now).transition(
+        BookingState.PAYMENT_HELD, now_utc=now, payment_status=PaymentStatus.HELD
+    ).transition(BookingState.BOOKING, now_utc=now).transition(
+        BookingState.CONFIRMED,
+        now_utc=now,
+        selected_option=flt_opt,
+        quoted_price=flt_opt.price,
+        provider_booking_ref="FLT-<X>&1",
+        payment_status=PaymentStatus.CAPTURED,
+    )
+    notifier.send_booking_confirmed(trip, confirmed)
+    assert len(edited) == 1
+    assert edited[0]["message_id"] == 777
+    assert edited[0]["parse_mode"] == "HTML"
+    assert edited[0]["reply_markup"] == {"inline_keyboard": []}
+    assert "IndiGo 6E-204" in edited[0]["text"]
+    assert "<code>FLT-&lt;X&gt;&amp;1</code>" in edited[0]["text"]
+
+    # Expiry edits original message and removes buttons (using remember_message fallback too)
+    notifier.remember_message("bkg_exp", "42001", 888)
+    expired = Booking(
+        booking_id="bkg_exp",
+        disruption_id="dis_exp",
+        trip_id=trip.trip_id,
+        user_id=trip.user_id,
+        state=BookingState.EXPIRED,
+        idempotency_key="idem_exp",
+        created_at_utc=now,
+        updated_at_utc=now,
+    )
+    notifier.send_expired(trip, expired)
+    assert len(edited) == 2
+    assert edited[1]["message_id"] == 888
+    assert edited[1]["reply_markup"] == {"inline_keyboard": []}
+    assert "Approval expired" in edited[1]["text"]
+
+    # UNKNOWN message contains exact requested phrase
+    unk = Booking(
+        booking_id="bkg_unk",
+        disruption_id="dis_unk",
+        trip_id=trip.trip_id,
+        user_id=trip.user_id,
+        state=BookingState.UNKNOWN,
+        idempotency_key="idem_unk",
+        created_at_utc=now,
+        updated_at_utc=now,
+        payment_status=PaymentStatus.HELD,
+    )
+    notifier.send_booking_unknown(trip, unk)
+    assert "Checking your booking, please don't book again" in sent[-1]["text"]
+
+    # FAILED message escapes reason and states simulated payment outcome
+    for pay_status, expected_phrase in (
+        (PaymentStatus.RELEASED, "hold was released"),
+        (PaymentStatus.REFUNDED, "was refunded"),
+        (PaymentStatus.NONE, "No simulated payment"),
+        (PaymentStatus.HELD, "pending release"),
+    ):
+        failed = Booking(
+            booking_id="bkg_fail",
+            disruption_id="dis_fail",
+            trip_id=trip.trip_id,
+            user_id=trip.user_id,
+            state=BookingState.FAILED,
+            idempotency_key="idem_fail",
+            created_at_utc=now,
+            updated_at_utc=now,
+            payment_status=pay_status,
+        )
+        notifier.send_booking_failed(trip, failed, "<b>Seat</b> gone & full")
+        assert "&lt;b&gt;Seat&lt;/b&gt; gone &amp; full" in sent[-1]["text"]
+        assert expected_phrase in sent[-1]["text"]
+
 
