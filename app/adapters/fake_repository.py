@@ -40,6 +40,14 @@ class InMemoryRepository:
         with self._lock:
             return self._trips.get(trip_id)
 
+    def list_demo_trips_for_session(self, session_id: str) -> list[Trip]:
+        with self._lock:
+            return [
+                t
+                for t in self._trips.values()
+                if t.is_demo and t.session_id == session_id
+            ]
+
     def get_user_rules(self, trip_id: str) -> UserRules | None:
         with self._lock:
             return self._rules.get(trip_id)

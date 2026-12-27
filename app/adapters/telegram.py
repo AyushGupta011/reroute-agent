@@ -192,6 +192,7 @@ class TelegramNotifier:
         *,
         bot_token: str,
         callback_store: CallbackStorePort,
+        repo: RepositoryPort | None = None,
         timeout_seconds: float = 15.0,
         api_base_url: str = "https://api.telegram.org",
         transport: httpx.BaseTransport | None = None,
@@ -199,6 +200,7 @@ class TelegramNotifier:
         self._bot_token = bot_token.strip()
         configure_telegram_logging(self._bot_token)
         self._callbacks = callback_store
+        self._repo = repo
         self._api_url = f"{api_base_url.rstrip('/')}/bot{self._bot_token}"
         self._sent_messages: dict[str, tuple[str, int]] = {}
         self._client = httpx.Client(
@@ -430,14 +432,13 @@ class TelegramNotifier:
         )
 
     def send_booking_confirmed(self, trip: Trip, booking: Booking) -> None:
-        lines = [
-            "✅ <b>Booking confirmed</b>",
-            (
-                f"{_esc(trip.origin)} → {_esc(trip.destination)} · "
-                f"{_esc(_format_day(trip.flight_date))}"
-            ),
-            "",
-        ]
+        header = (
+            "✅ <b>Booking confirmed</b>\n"
+            f"{_esc(trip.origin)} → {_esc(trip.destination)} · "
+            f"{_esc(_format_day(trip.flight_date))}"
+        )
+        sections: list[str] = [header]
+
         is_mock = False
         if booking.selected_option is not None:
             opt = booking.selected_option
@@ -446,20 +447,28 @@ class TelegramNotifier:
             carrier = _esc(_display_carrier(opt))
             code = _esc(opt.service_code)
             dep = _esc(_format_ist_time(opt.departure_utc, ref_date=trip.flight_date))
-            lines.append(f"<b>{carrier} {code}</b> {icon}")
-            lines.append(f"🕒 {dep} departure")
+            rules = self._repo.get_user_rules(trip.trip_id) if self._repo is not None else None
+            buffer_min = rules.buffer_minutes if rules is not None else 0
+            arr_dt = opt.door_to_door_arrival_utc(buffer_min)
+            arr = _esc(_format_ist_time(arr_dt, ref_date=trip.flight_date))
+            detail_lines = [
+                f"<b>{carrier} {code}</b> {icon}",
+                f"🕒 {dep} departure · {arr} at destination",
+            ]
             if booking.quoted_price is not None:
-                lines.append(f"💰 {_esc(_format_price(booking.quoted_price))}")
+                detail_lines.append(f"💰 {_esc(_format_price(booking.quoted_price))}")
+            sections.append("\n".join(detail_lines))
+
         ref = _esc(booking.provider_booking_ref or "pending")
-        lines.append(f"🎫 Reference: <code>{ref}</code>")
+        sections.append(f"🎫 Reference: <code>{ref}</code>")
+
         if is_mock:
-            lines.append("")
-            lines.append(_MOCK_FOOTER)
+            sections.append(_MOCK_FOOTER)
 
         self._edit_or_send(
             trip.linked_telegram_user_id,
             booking.booking_id,
-            "\n".join(lines),
+            "\n\n".join(sections),
             remove_buttons=True,
         )
 

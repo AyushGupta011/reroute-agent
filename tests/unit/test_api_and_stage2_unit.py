@@ -162,6 +162,115 @@ def test_api_trips_webhook_hmac_dedupe_and_timeline() -> None:
     assert tl.json()["events"][0]["occurred_at_ist"].endswith("IST")
 
 
+def test_demo_web_session_isolation_approval_retry_and_hidden_fields() -> None:
+    c = _container(demo_mode=True)
+    app = create_app(c)
+    alice = TestClient(app)
+    bob = TestClient(app)
+
+    created = alice.post("/trips", json=_trip_payload(is_demo=True))
+    assert created.status_code == 201
+    trip_id = created.json()["trip_id"]
+
+    # Bob sees zero trips and cannot access or approve Alice's trip
+    assert bob.get("/demo/trips").json()["trips"] == []
+    assert bob.get(f"/trips/{trip_id}").status_code == 403
+    assert len(alice.get("/demo/trips").json()["trips"]) == 1
+
+    # Cancel and simulate worker searching options
+    cancel = alice.post(f"/demo/trips/{trip_id}/cancel", json={"reason": "Weather"})
+    assert cancel.status_code == 202
+    booking_id = cancel.json()["booking_id"]
+    disruption_id = cancel.json()["disruption_id"]
+    from app.usecases.search_options import search_options
+
+    search_options(
+        booking=c.repo.get_booking(booking_id),
+        trip=c.repo.get_trip(trip_id),
+        rules=c.repo.get_user_rules(trip_id),
+        repo=c.repo,
+        registry=c.registry,
+        notifier=c.notifier,
+        clock=c.clock,
+    )
+
+    # Check internal fields are hidden from public GET /trips/{id}, /demo/trips, /timeline
+    forbidden_keys = {
+        "idempotency_key",
+        "version",
+        "lease_owner",
+        "lease_expires_at_utc",
+        "payment_hold_ref",
+        "payment_capture_ref",
+        "payment_release_ref",
+        "payment_refund_ref",
+        "source_event_id",
+        "session_id",
+        "linked_telegram_user_id",
+        "last_error",
+        "user_id",
+        "passenger_name",
+    }
+    trip_json = alice.get(f"/trips/{trip_id}").json()
+    assert not (forbidden_keys & set(trip_json.keys()))
+    bk_json = trip_json["bookings"][0]
+    assert not (forbidden_keys & set(bk_json.keys()))
+    assert bk_json["available_options"][0]["door_to_door_arrival_ist"].endswith("IST")
+
+    tl_json = alice.get(f"/trips/{trip_id}/timeline").json()
+    for ev in tl_json["events"]:
+        assert not (forbidden_keys & set(ev["details"].keys()))
+
+    # Bob cannot approve Alice's booking
+    assert (
+        bob.post(
+            f"/demo/trips/{trip_id}/bookings/{booking_id}/approve",
+            json={"option_id": "f1"},
+        ).status_code
+        == 403
+    )
+
+    # Alice approves and confirms booking; repeat tap is idempotent
+    ok = alice.post(
+        f"/demo/trips/{trip_id}/bookings/{booking_id}/approve",
+        json={"option_id": "f1"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["booking_state"] == "CONFIRMED"
+    assert ok.json()["payment_status"] == "CAPTURED"
+    assert ok.json()["provider_booking_ref"]
+
+    # Retry blocked while CONFIRMED
+    assert (
+        alice.post(f"/demo/trips/{trip_id}/disruptions/{disruption_id}/retry").status_code
+        == 409
+    )
+
+
+def test_fail_fast_settings_validation() -> None:
+    from app.domain.errors import ProviderConfigError, ValidationError
+
+    with pytest.raises(ProviderConfigError, match="duffel_test_"):
+        Settings(flight_provider="duffel_test").validate_fail_fast()
+    with pytest.raises(ProviderConfigError, match="Unsupported FLIGHT_PROVIDER"):
+        Settings(flight_provider="bogus_airline").validate_fail_fast()
+    with pytest.raises(ProviderConfigError, match="BUS_PROVIDER"):
+        Settings(bus_provider="real_bus").validate_fail_fast()
+    with pytest.raises(ProviderConfigError, match="AEROAPI_API_KEY"):
+        Settings(flight_status_provider="aeroapi", aeroapi_api_key="").validate_fail_fast()
+    with pytest.raises(ValidationError, match="CORS_ORIGINS"):
+        Settings(cors_origins="*").validate_fail_fast()
+    with pytest.raises(ValidationError, match="WEBHOOK_HMAC_SECRET"):
+        Settings(app_env="production").validate_fail_fast()
+    with pytest.raises(ValidationError, match="MOCK_AIRLINE_ADMIN_ENABLED"):
+        Settings(
+            app_env="production",
+            webhook_hmac_secret="a" * 24,
+            session_secret="b" * 24,
+            mock_airline_admin_enabled=True,
+        ).validate_fail_fast()
+
+
 def test_api_demo_session_isolation_and_demo_mode_gate() -> None:
     c = _container(demo_mode=True)
     client = TestClient(create_app(c))

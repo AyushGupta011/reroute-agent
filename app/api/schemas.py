@@ -1,4 +1,4 @@
-"""Pydantic request and response schemas for the HTTP API."""
+"""Pydantic request and public response schemas (internal fields hidden)."""
 
 from __future__ import annotations
 
@@ -68,6 +68,8 @@ class OptionOut(BaseModel):
     departure_ist: str
     arrival_utc: str
     arrival_ist: str
+    door_to_door_arrival_utc: str
+    door_to_door_arrival_ist: str
     price_amount: str
     price_currency: str
     seats_available: int
@@ -77,20 +79,21 @@ class OptionOut(BaseModel):
 
 
 class BookingOut(BaseModel):
+    """Public booking summary — omits idempotency keys, leases, versions, and raw errors."""
+
     booking_id: str
     disruption_id: str
     state: str
     attempt_number: int
-    previous_booking_id: str | None
-    idempotency_key: str
     payment_status: str
-    manual_review_required: bool
+    needs_review: bool
+    selected_option_id: str | None
     approval_expires_at_utc: str | None
     approval_expires_at_ist: str | None
     provider_booking_ref: str | None
     explanation: str | None
-    last_error: str | None
-    version: int
+    status_message: str | None
+    can_retry: bool
     available_options: list[OptionOut]
 
 
@@ -102,14 +105,21 @@ class TripOut(BaseModel):
     destination: str
     scheduled_arrival_utc: str
     scheduled_arrival_ist: str
-    user_id: str
-    passenger_name: str
     is_demo: bool
     flight_provider: str
     bus_provider: str
     data_source_notice: str
     rules: dict[str, Any]
     bookings: list[BookingOut]
+
+
+class DemoTripListOut(BaseModel):
+    demo_mode: bool
+    web_approval_allowed: bool
+    flight_provider: str
+    bus_provider: str
+    data_source_notice: str
+    trips: list[TripOut]
 
 
 class TimelineEventOut(BaseModel):
@@ -122,7 +132,7 @@ class TimelineEventOut(BaseModel):
     actor: str
     occurred_at_utc: str
     occurred_at_ist: str
-    payload: dict[str, Any]
+    details: dict[str, Any]
 
 
 class TimelineOut(BaseModel):
@@ -156,3 +166,16 @@ class CancellationResponse(BaseModel):
 
 class DemoCancelRequest(BaseModel):
     reason: str = Field(default="Demo simulated cancellation", max_length=500)
+
+
+class DemoApproveRequest(BaseModel):
+    option_id: str = Field(min_length=1, max_length=128)
+
+
+class DemoApproveResponse(BaseModel):
+    status: str
+    booking_id: str
+    booking_state: str
+    payment_status: str
+    provider_booking_ref: str | None = None
+    message: str

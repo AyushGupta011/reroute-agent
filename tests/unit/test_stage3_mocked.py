@@ -826,11 +826,8 @@ def test_telegram_html_formatting_escaping_and_button_removal() -> None:
         return httpx.Response(404)
 
     callbacks = InMemoryCallbackStore()
-    notifier = TelegramNotifier(
-        bot_token="123:FMT", callback_store=callbacks, transport=httpx.MockTransport(handler)
-    )
-
-    trip = Trip(
+    fmt_repo = InMemoryRepository()
+    fmt_trip = Trip(
         trip_id="t_fmt",
         flight_number="AI101",
         flight_date=date(2026, 12, 27),
@@ -840,6 +837,22 @@ def test_telegram_html_formatting_escaping_and_button_removal() -> None:
         user_id="u1",
         linked_telegram_user_id="42001",
     )
+    fmt_repo.save_trip(
+        fmt_trip,
+        UserRules(
+            max_price=Money("8000", "INR"),
+            latest_arrival_utc=datetime(2026, 12, 27, 23, 0, tzinfo=UTC),
+            buffer_minutes=30,
+        ),
+    )
+    notifier = TelegramNotifier(
+        bot_token="123:FMT",
+        callback_store=callbacks,
+        repo=fmt_repo,
+        transport=httpx.MockTransport(handler),
+    )
+
+    trip = fmt_trip
     # 13:28 UTC = 18:58 IST; 15:58 UTC + 30m d2d = 16:28 UTC = 21:58 IST
     flt_opt = Option(
         option_id="flt_1",
@@ -939,7 +952,15 @@ def test_telegram_html_formatting_escaping_and_button_removal() -> None:
     assert edited[0]["parse_mode"] == "HTML"
     assert edited[0]["reply_markup"] == {"inline_keyboard": []}
     assert "IndiGo 6E-204" in edited[0]["text"]
+    assert "18:58 departure · 21:58 at destination" in edited[0]["text"]
     assert "<code>FLT-&lt;X&gt;&amp;1</code>" in edited[0]["text"]
+    assert (
+        "DEL → BOM · 27 Dec\n\n<b>IndiGo 6E-204</b> ✈️\n"
+        "🕒 18:58 departure · 21:58 at destination\n"
+        "💰 ₹5,400\n\n"
+        "🎫 Reference: <code>FLT-&lt;X&gt;&amp;1</code>\n\n"
+        "🧪 <i>Mock data: no real booking or payment</i>"
+    ) in edited[0]["text"]
 
     # Expiry edits original message and removes buttons (using remember_message fallback too)
     notifier.remember_message("bkg_exp", "42001", 888)

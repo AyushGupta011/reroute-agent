@@ -323,6 +323,15 @@ class PostgresRepository:
             row = session.get(TripRow, trip_id)
             return _row_to_trip(row) if row is not None else None
 
+    def list_demo_trips_for_session(self, session_id: str) -> list[Trip]:
+        stmt = (
+            select(TripRow)
+            .where(TripRow.is_demo.is_(True), TripRow.session_id == session_id)
+            .order_by(TripRow.created_at_utc.desc())
+        )
+        with self._session() as session:
+            return [_row_to_trip(r) for r in session.scalars(stmt).all()]
+
     def get_user_rules(self, trip_id: str) -> UserRules | None:
         with self._session() as session:
             row = session.get(TripRow, trip_id)

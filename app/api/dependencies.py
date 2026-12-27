@@ -51,7 +51,7 @@ class AppContainer:
 
 def build_default_container(settings: Settings | None = None) -> AppContainer:
     cfg = settings or Settings()
-    domain_cfg = cfg.to_domain_config()
+    domain_cfg = cfg.validate_fail_fast()
     engine = build_engine(cfg.database_url)
     repo = PostgresRepository(engine)
     payments = PostgresSimulatedPayments(engine)
@@ -84,6 +84,7 @@ def build_default_container(settings: Settings | None = None) -> AppContainer:
         notifier = TelegramNotifier(
             bot_token=cfg.telegram_bot_token,
             callback_store=callbacks,
+            repo=repo,
         )
         poller = TelegramPoller(
             bot_token=cfg.telegram_bot_token,

@@ -95,5 +95,17 @@ services:
       mock_airline:
         condition: service_healthy
 
+  web:
+    build:
+      context: ./web
+      args:
+        BACKEND_INTERNAL_URL: http://api:8000
+    environment:
+      BACKEND_INTERNAL_URL: http://api:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+
 volumes:
   postgres_data:
